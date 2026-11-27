@@ -65,25 +65,27 @@
 
 ---
 
-## 模板 4：独立代码审查 Prompt（传给 `codex-bridge review`）
+## 模板 4：带验收准则的代码审查 Prompt（传给 `codex-bridge review --prompt-file`）
 
 ```markdown
-请基于当前 git diff 与以下 Spec 验收标准做严格工程审查，输出分为两级：
+请基于给定差异范围与以下 Spec 验收标准做严格工程审查，输出分为两级：
 
 1. **Blocker（阻断级）**：仅限会导致算错钱、丢数据、越权/鉴权绕过、发错外部消息、核心流程崩溃或发布事故的问题，且必须写清精确文件路径、行号与具体触发路径。
 2. **Nit（建议级）**：风格偏好、可后续优化项、需要多个极端条件巧合才触发的理论边缘情况（不阻断合并）。
 
-最后给出明确结论：`PASS`（无 Blocker）或 `BLOCK`（存在 Blocker）。
+最后在单独一行给出明确结论：`结论：PASS`（无 Blocker）或 `结论：BLOCK`（存在 Blocker）。
 ```
+
+> 注：如果只需要 Codex 原生 P0–P3 审查，直接不传 `--prompt-file` 运行 `codex-bridge review --uncommitted` / `--base <branch>` / `--commit <sha>`；如需自动门禁返回非零退出码（`2`），加上 `--fail-on-block`。
 
 ---
 
-## 启用清单（准备正式生效时按需执行）
+## 启用清单
 
-1. **推荐：全局按需手动启用（不污染日常对话）**
-   - 直接将整个 Skill 目录复制到 `~/.gemini/config/skills/<skill-name>/`（**不需要**写入全局 `GEMINI.md`）。
-   - 日常在任意项目对话里输入 **`/<skill-name>`** 手动激活（例如 `/codex-collab`），也可在激活时顺手指定 Worker 与思考强度。
-2. **可选：常驻自动触发模式**
-   - 仅当你希望每个对话都强制走这套协作总则时，才把 `GEMINI.draft.md` 合并进 `~/.gemini/config/GEMINI.md` 或 `<项目根>/GEMINI.md`。
+1. **推荐：全局严格手动启用（不干扰普通对话）**
+   - 运行仓库根目录的 `./install.sh`（支持 `--name <短名>` 自定义斜杠名）。
+   - 安装完成后，在任意项目对话里输入 **`/<skill-name>`** 手动激活。
+2. **可选：常驻自动规则模式**
+   - 仅当你希望每个对话都常驻遵循这套协作原则时，才将 [GEMINI.optional.md](./GEMINI.optional.md) 的内容按需合并进 `~/.gemini/config/GEMINI.md` 或 `<项目根>/GEMINI.md`，并把其中 Skill 路径改成你实际安装的路径。
 3. **Antigravity 沙箱放行说明**
-   - 由于本机 `codex` 位于 `~/.nvs/default/bin/codex` 且需要联网与 `~/.codex/auth.json`，首次通过 `codex-bridge` 调用时按提示放行即可（统一脚本入口 + `--prompt-file` 便于一次授权复用）。
+   - 由于本机 `codex` 位于 `~/.nvs/default/bin/codex` 且需要联网与 `~/.codex/auth.json`，首次通过 `codex-bridge` 调用时按提示放行即可。

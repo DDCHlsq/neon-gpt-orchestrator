@@ -6,33 +6,46 @@ neon-gpt-orchestrator Skill.
 Zero SQLite/rollout hacks — uses Codex's first-party protocol:
   - thread/start + thread/name/set (native `source=vscode` + `[AGY·查/写/审]` title)
   - turn/start / thread/resume / review/start
-  - thread/list / thread/read (cross-session history recovery for AGY)
+  - thread/list (paginated) / thread/read (text, --full, or --json)
   - thread/archive (cleanup)
-  - 3-tier approval funnel for work/resume:
-      1) workspaceWrite (network enabled by default)
-      2) approvalPolicy="on-request" + approvalsReviewer="auto_review"
-      3) Escalated approvals surface as CODEX_APPROVAL_REQUIRED and read
-         `accept | acceptForSession | decline` from stdin (with timeout auto-decline).
+
+Key reliability guarantees:
+  - Continuous background stderr drain into a bounded buffer (prevents pipe deadlock)
+  - Full cleanup on initialize/RPC errors (close stdin, wait, kill+wait, close pipes)
+  - Buffers pre-response notifications instead of dropping them
+  - Filters all turn events strictly by (threadId, turnId); terminates on fatal errors
+  - Non-blocking raw-fd approval stdin reader with monotonic wall-clock deadline & request ID binding
+  - Tracks item/started payloads so fileChange approvals include full diff context
+  - Preserves thread settings & honors explicit --dir on resume
+  - Isolates --worktree under ~/.cache/agy-worktrees (outside /tmp) and preserves repo subpaths
+  - Atomic --out writes (never overwrites existing output on failed runs)
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
+import errno
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
+# Supported presets aligned with codex-cli 0.172.0 model catalog:
+# gpt-6.2-astra supports standard ("default") and fast ("fast" -> priority).
+# gpt-6.2-sol supports standard ("default"), fast ("fast" -> priority), and "ultrafast".
 PRESETS: dict[str, tuple[str, str]] = {
     "astra-standard": ("gpt-6.2-astra", "default"),
     "astra-fast": ("gpt-6.2-astra", "fast"),
-    "astra-ultrafast": ("gpt-6.2-astra", "ultrafast"),
     "sol-standard": ("gpt-6.2-sol", "default"),
     "sol-fast": ("gpt-6.2-sol", "fast"),
     "sol-ultrafast": ("gpt-6.2-sol", "ultrafast"),
@@ -41,13 +54,12 @@ PRESETS: dict[str, tuple[str, str]] = {
 ALIASES: dict[str, str] = {
     "6.2 astra standard": "astra-standard",
     "6.2 astra fast": "astra-fast",
-    "6.2 astra ultrafast": "astra-ultrafast",
     "6.2 sol standard": "sol-standard",
     "6.2 sol fast": "sol-fast",
     "6.2 sol ultrafast": "sol-ultrafast",
 }
 
-EFFORTS = ("low", "medium", "high", "xhigh")
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 
 PREFIX_MAP = {
     "ask": "[AGY·查]",
@@ -72,10 +84,15 @@ def resolve_worker(raw: str) -> tuple[str, str, str]:
         return key, model, tier
     if ":" in raw:
         model, tier = raw.split(":", 1)
-        return raw.strip(), model.strip(), tier.strip()
+        model = model.strip()
+        tier = tier.strip()
+        if not model or not tier:
+            raise SystemExit(f"Invalid custom --worker '{raw}'. Expected 'model:service_tier'.")
+        return raw.strip(), model, tier
     valid = ", ".join(PRESETS.keys())
     raise SystemExit(
-        f"Invalid --worker '{raw}'. Use a preset ({valid}) or custom 'model:service_tier'."
+        f"Invalid --worker '{raw}'. Use a preset ({valid}) or custom 'model:service_tier'. "
+        "(Note: gpt-6.2-astra does not support ultrafast.)"
     )
 
 
@@ -115,26 +132,99 @@ def format_thread_name(kind: str, raw_title: str | None, fallback_prompt: str | 
     return f"{prefix} {base}"
 
 
-def is_git_repo(directory: Path) -> bool:
+def preserve_agy_prefix(new_title: str, existing_name: str | None) -> str:
+    title = new_title.strip()
+    if title.startswith("[AGY"):
+        return title
+    if existing_name:
+        m = re.match(r"^(\[AGY[^\]]*\])\s*", existing_name.strip())
+        if m:
+            return f"{m.group(1)} {title}"
+    return f"[AGY] {title}"
+
+
+def git_worktree_info(directory: Path) -> tuple[bool, Path | None, Path | None]:
+    """Return (is_inside_work_tree, repo_root, rel_subpath)."""
     proc = subprocess.run(
-        ["git", "-C", str(directory), "rev-parse", "--is-inside-work-tree"],
-        stdout=subprocess.DEVNULL,
+        ["git", "-C", str(directory), "rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
         check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode != 0:
+        return False, None, None
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2 or lines[0] != "true":
+        return False, None, None
+    repo_root = Path(lines[1]).resolve()
+    resolved_dir = directory.resolve()
+    try:
+        rel = resolved_dir.relative_to(repo_root)
+    except ValueError:
+        rel = Path(".")
+    return True, repo_root, rel
 
 
-def create_isolated_worktree(repo_dir: Path) -> tuple[Path, str]:
-    if not is_git_repo(repo_dir):
-        raise SystemExit("--worktree requires target --dir to be a Git repository.")
+def git_dirty_status(repo_root: Path, include_ignored: bool = False) -> tuple[bool, list[str]]:
+    cmd = ["git", "-C", str(repo_root), "status", "--porcelain"]
+    if include_ignored:
+        cmd.append("--ignored=matching")
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, []
+    return True, [ln for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def git_head_sha(repo_root: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def worktree_base_dir() -> Path:
+    """Keep isolated worktrees OUTSIDE /tmp so workspaceWrite sandboxes cannot cross-write siblings."""
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    fallback = Path.home() / ".cache"
+    if xdg_cache:
+        cand = Path(xdg_cache).expanduser().resolve()
+        tmp_roots = {Path("/tmp").resolve(), Path("/private/tmp").resolve(), Path(tempfile.gettempdir()).resolve()}
+        if any(cand == t or str(cand).startswith(str(t) + os.sep) for t in tmp_roots):
+            base = fallback
+        else:
+            base = cand
+    else:
+        base = fallback
+    root = base / "agy-worktrees"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def create_isolated_worktree(target_dir: Path) -> dict[str, Any]:
+    in_wt, repo_root, rel_subpath = git_worktree_info(target_dir)
+    if not in_wt or repo_root is None:
+        raise SystemExit("--worktree requires target --dir to be inside a Git working tree.")
+    head_sha = git_head_sha(repo_root)
+    if not head_sha:
+        raise SystemExit("--worktree requires at least one commit (HEAD) in the Git repository.")
+    _, dirty_lines = git_dirty_status(repo_root)
+
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     branch = f"agy-work-{ts}-{os.getpid()}"
-    wt_root = Path(tempfile.gettempdir()) / "agy-worktrees"
-    wt_root.mkdir(parents=True, exist_ok=True)
-    wt_path = wt_root / f"{repo_dir.name}-{ts}-{os.getpid()}"
+    wt_root = worktree_base_dir() / f"{repo_root.name}-{ts}-{os.getpid()}"
     proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "worktree", "add", "-b", branch, str(wt_path)],
+        ["git", "-C", str(repo_root), "worktree", "add", "-b", branch, str(wt_root), "HEAD"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -142,35 +232,188 @@ def create_isolated_worktree(repo_dir: Path) -> tuple[Path, str]:
     )
     if proc.returncode != 0:
         raise SystemExit(f"Failed to create git worktree: {proc.stderr.strip()}")
-    return wt_path, branch
+
+    effective_cwd = (wt_root / rel_subpath).resolve() if rel_subpath and str(rel_subpath) != "." else wt_root.resolve()
+    info: dict[str, Any] = {
+        "source_repo": str(repo_root),
+        "worktree_path": str(wt_root.resolve()),
+        "worktree_root": str(wt_root.resolve()),
+        "worktree_cwd": str(effective_cwd),
+        "relative_subpath": str(rel_subpath or "."),
+        "branch": branch,
+        "base_commit": head_sha,
+        "source_repo_had_uncommitted_changes": bool(dirty_lines),
+    }
+    if not effective_cwd.exists():
+        cleanup_unmodified_worktree(info)
+        raise SystemExit(
+            f"Target subdirectory '{rel_subpath}' does not exist at HEAD ({head_sha[:8]}). "
+            "Commit it first or run without --worktree."
+        )
+    print("=== CODEX_WORKTREE_CREATED ===", flush=True)
+    print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
+    return info
 
 
-def read_approval_decision(timeout_sec: int, stdin_consumed: bool) -> str:
-    """Wait on stdin for 'accept', 'acceptForSession', or 'decline'. Defaults to 'decline'."""
-    if stdin_consumed or sys.stdin is None or sys.stdin.closed:
-        return "decline"
-    try:
-        ready, _, _ = select.select([sys.stdin], [], [], max(1, timeout_sec))
-    except (OSError, ValueError):
-        return "decline"
-    if not ready:
-        return "decline"
-    line = sys.stdin.readline()
-    if not line:
-        return "decline"
-    raw = line.strip().lower()
-    if raw in ("accept", "approve", "approved", "y", "yes"):
-        return "accept"
-    if raw in ("acceptforsession", "accept-for-session", "session"):
-        return "acceptForSession"
-    return "decline"
+def cleanup_unmodified_worktree(wt_info: dict[str, Any]) -> bool:
+    """Remove worktree+branch ONLY when verified completely clean (including ignored files)."""
+    wt_root = Path(wt_info["worktree_root"])
+    repo_root = Path(wt_info["source_repo"])
+    branch = wt_info["branch"]
+    base_commit = wt_info["base_commit"]
+    if not wt_root.exists():
+        return True
+    status_ok, dirty = git_dirty_status(wt_root, include_ignored=True)
+    cur_head = git_head_sha(wt_root)
+    if (not status_ok) or (cur_head is None) or dirty or (cur_head != base_commit):
+        print(
+            f"Preserving worktree at {wt_root} (branch: {branch}) because changes exist or status could not be verified. "
+            f"Inspect or clean up manually with: git -C {repo_root} worktree remove --force {wt_root}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    rm_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "remove", str(wt_root)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if rm_proc.returncode != 0:
+        print(f"Failed to remove worktree {wt_root}: {rm_proc.stderr.strip()}", file=sys.stderr, flush=True)
+        return False
+    br_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "branch", "-D", branch],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    return br_proc.returncode == 0
 
 
-def build_approval_response(method: str, params: dict[str, Any], decision: str) -> dict[str, Any]:
+def list_repo_worktree_roots(repo_root: Path) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    roots: set[str] = {str(repo_root.resolve())}
+    if proc.returncode != 0:
+        return roots
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            roots.add(str(Path(line[len("worktree ") :].strip()).resolve()))
+    return roots
+
+
+class ApprovalStdinReader:
+    """Raw-fd non-blocking line reader with strict monotonic deadline & request-ID matching."""
+
+    def __init__(self, stdin_consumed: bool) -> None:
+        self.disabled = stdin_consumed
+        self.fd: int | None = None
+        self.buf = bytearray()
+        if not stdin_consumed:
+            try:
+                self.fd = sys.stdin.fileno()
+            except Exception:
+                self.disabled = True
+
+    def _drain_available(self) -> None:
+        if self.fd is None:
+            return
+        while True:
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                return
+            try:
+                chunk = os.read(self.fd, 4096)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return
+                return
+            if not chunk:
+                self.disabled = True
+                return
+            self.buf.extend(chunk)
+
+    def discard_stale(self) -> None:
+        """Drop any leftover/late bytes queued before the new approval prompt."""
+        if self.disabled or self.fd is None:
+            return
+        self._drain_available()
+        self.buf.clear()
+
+    def read_decision(self, request_id: str, timeout_sec: int) -> tuple[str, bool]:
+        """Return (decision, timed_out). Strictly requires `<request_id> <decision>` so late replies cannot approve later requests."""
+        if self.disabled or self.fd is None:
+            return "decline", False
+
+        deadline = time.monotonic() + max(1, timeout_sec)
+        while True:
+            nl_idx = self.buf.find(b"\n")
+            if nl_idx != -1:
+                raw_line = bytes(self.buf[:nl_idx]).decode("utf-8", errors="replace").strip()
+                del self.buf[: nl_idx + 1]
+                if not raw_line:
+                    continue
+                parts = raw_line.split()
+                if len(parts) < 2 or parts[0] != request_id:
+                    print(
+                        f"Ignoring approval input not tagged with current request_id '{request_id}'.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                token = parts[1].lower()
+                if token in ("accept", "approve", "approved", "y", "yes"):
+                    return "accept", False
+                if token in ("acceptforsession", "accept-for-session", "session", "approved_for_session"):
+                    return "acceptForSession", False
+                return "decline", False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "decline", True
+
+            try:
+                ready, _, _ = select.select([self.fd], [], [], min(remaining, 0.5))
+            except (OSError, ValueError):
+                return "decline", False
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.fd, 4096)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                return "decline", False
+            if not chunk:
+                self.disabled = True
+                return "decline", False
+            self.buf.extend(chunk)
+
+
+def build_approval_response(
+    method: str, params: dict[str, Any], decision: str, timed_out: bool
+) -> dict[str, Any]:
     if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
         return {"decision": decision}
     if method in ("execCommandApproval", "applyPatchApproval"):
-        return {"decision": "approved" if decision in ("accept", "acceptForSession") else "denied"}
+        if decision == "accept":
+            return {"decision": "approved"}
+        if decision == "acceptForSession":
+            return {"decision": "approved_for_session"}
+        if timed_out:
+            return {"decision": "timed_out"}
+        return {"decision": {"denied": {"rejection": "Declined by operator"}}}
     if method == "item/permissions/requestApproval":
         if decision in ("accept", "acceptForSession"):
             return {
@@ -189,28 +432,50 @@ class AppServerClient:
         codex_bin: str,
         config_overrides: list[str] | None = None,
         approval_timeout: int = 180,
+        rpc_timeout: int = 60,
         stdin_consumed: bool = False,
     ) -> None:
         cmd = [codex_bin, "app-server", "--stdio"]
         for ov in config_overrides or []:
             cmd.extend(["-c", ov])
         self.approval_timeout = approval_timeout
-        self.stdin_consumed = stdin_consumed
+        self.rpc_timeout = rpc_timeout
+        self.approval_reader = ApprovalStdinReader(stdin_consumed=stdin_consumed)
+        self.pending_notifications: collections.deque[dict[str, Any]] = collections.deque()
+        self.started_items: dict[str, dict[str, Any]] = {}
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
+        self._stdout_buf = bytearray()
+        self._stdout_eof = False
+        self._approval_seq = 0
+        self._req_id = 0
+        self._closed = False
+
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
-        self._req_id = 0
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
 
-    def __enter__(self) -> "AppServerClient":
-        self.initialize()
-        return self
+    def _drain_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            for raw in iter(self.proc.stderr.readline, b""):
+                self._stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\n"))
+        except Exception:
+            pass
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def stderr_tail(self) -> str:
+        return "\n".join(self._stderr_lines)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             if self.proc.stdin and not self.proc.stdin.closed:
                 self.proc.stdin.close()
@@ -219,12 +484,101 @@ class AppServerClient:
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            try:
+                if pipe and not pipe.closed:
+                    pipe.close()
+            except Exception:
+                pass
+        self._stderr_thread.join(timeout=1.0)
 
-    def _send(self, payload: dict[str, Any]) -> None:
+    def __enter__(self) -> "AppServerClient":
+        try:
+            self.initialize()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _send(self, payload: dict[str, Any], deadline: float | None = None) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = self.proc.stdin.fileno()
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            wait_sec = 0.5
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"Timed out writing RPC payload to codex app-server.\nstderr tail:\n{self.stderr_tail()}"
+                    )
+                wait_sec = min(rem, 0.5)
+            _, wready, _ = select.select([], [fd], [], wait_sec)
+            if not wready:
+                continue
+            n = os.write(fd, view[written : written + 65536])
+            if n <= 0:
+                raise BrokenPipeError("codex app-server stdin closed while writing")
+            written += n
+
+    def _read_next_json(self, deadline: float | None = None) -> dict[str, Any]:
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        while True:
+            nl_idx = self._stdout_buf.find(b"\n")
+            if nl_idx != -1:
+                line = bytes(self._stdout_buf[:nl_idx]).decode("utf-8", errors="replace").strip()
+                del self._stdout_buf[: nl_idx + 1]
+                if not line.startswith("{"):
+                    continue
+                try:
+                    return json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+            if self._stdout_eof:
+                raise RuntimeError(
+                    f"codex app-server closed unexpectedly (rc={self.proc.poll()}).\n"
+                    f"stderr tail:\n{self.stderr_tail()}"
+                )
+
+            wait_sec = 0.5
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for codex app-server response.\nstderr tail:\n{self.stderr_tail()}"
+                    )
+                wait_sec = min(rem, 0.5)
+
+            ready, _, _ = select.select([fd], [], [], wait_sec)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                self._stdout_eof = True
+                continue
+            self._stdout_buf.extend(chunk)
+
+    def _record_item_started(self, msg: dict[str, Any]) -> None:
+        if msg.get("method") == "item/started":
+            item = (msg.get("params") or {}).get("item") or {}
+            iid = item.get("id")
+            if isinstance(iid, str):
+                self.started_items[iid] = item
 
     def _handle_server_request(self, msg: dict[str, Any]) -> None:
         rid = msg.get("id")
@@ -234,21 +588,38 @@ class AppServerClient:
             return
 
         if method in APPROVAL_METHODS:
+            self._approval_seq += 1
+            req_tag = f"req-{self._approval_seq}"
+            self.approval_reader.discard_stale()
+
+            item_id = params.get("itemId")
+            started_item = self.started_items.get(item_id) if isinstance(item_id, str) else None
+            file_changes = params.get("fileChanges")
+            if file_changes is None and started_item is not None:
+                file_changes = started_item.get("changes") or started_item
+
             summary = {
+                "request_id": req_tag,
                 "method": method,
-                "command": params.get("command"),
-                "cwd": params.get("cwd"),
+                "item_id": item_id,
+                "command": params.get("command") or (started_item.get("command") if started_item else None),
+                "cwd": params.get("cwd") or (started_item.get("cwd") if started_item else None),
+                "grant_root": params.get("grantRoot"),
                 "reason": params.get("reason"),
-                "fileChanges": params.get("fileChanges"),
+                "file_changes": file_changes,
                 "permissions": params.get("permissions"),
-                "reply_options": ["accept", "acceptForSession", "decline"],
+                "reply_format": f"REQUIRED: `{req_tag} accept` | `{req_tag} acceptForSession` | `{req_tag} decline` (bare decisions are rejected)",
                 "timeout_seconds": self.approval_timeout,
             }
             print("=== CODEX_APPROVAL_REQUIRED ===", flush=True)
             print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-            decision = read_approval_decision(self.approval_timeout, self.stdin_consumed)
-            print(f"=== CODEX_APPROVAL_DECISION === {decision}", flush=True)
-            result = build_approval_response(method, params, decision)
+            decision, timed_out = self.approval_reader.read_decision(req_tag, self.approval_timeout)
+            print(
+                f"=== CODEX_APPROVAL_DECISION === {req_tag} {decision}"
+                + (" (timed_out)" if timed_out else ""),
+                flush=True,
+            )
+            result = build_approval_response(method, params, decision, timed_out)
             self._send({"jsonrpc": "2.0", "id": rid, "result": result})
             return
 
@@ -263,21 +634,6 @@ class AppServerClient:
             }
         )
 
-    def _readline_json(self) -> dict[str, Any]:
-        assert self.proc.stdout is not None
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                stderr_txt = self.proc.stderr.read() if self.proc.stderr else ""
-                raise RuntimeError(f"codex app-server closed unexpectedly. stderr:\n{stderr_txt}")
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                return json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
     def initialize(self) -> dict[str, Any]:
         res = self.call(
             "initialize",
@@ -285,7 +641,7 @@ class AppServerClient:
                 "clientInfo": {
                     "name": "codex-bridge",
                     "title": "AGY Codex Bridge",
-                    "version": "0.3.0",
+                    "version": "0.4.0",
                 }
             },
         )
@@ -298,66 +654,139 @@ class AppServerClient:
         req: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             req["params"] = params
-        self._send(req)
+        deadline = time.monotonic() + self.rpc_timeout
+        self._send(req, deadline=deadline)
 
         while True:
-            msg = self._readline_json()
+            msg = self._read_next_json(deadline=deadline)
             if msg.get("id") == rid and ("result" in msg or "error" in msg):
                 if "error" in msg:
                     raise RuntimeError(f"RPC error in {method}: {msg['error']}")
                 return msg.get("result") or {}
             if "id" in msg and "method" in msg:
                 self._handle_server_request(msg)
+            elif "method" in msg:
+                self._record_item_started(msg)
+                self.pending_notifications.append(msg)
 
-    def wait_for_turn_completion(self, target_turn_id: str | None = None) -> dict[str, Any]:
-        agent_messages: list[str] = []
+    def wait_for_turn_completion(
+        self,
+        thread_id: str,
+        target_turn_id: str | None = None,
+        is_review: bool = False,
+    ) -> dict[str, Any]:
+        final_answer_messages: list[str] = []
+        fallback_agent_messages: list[str] = []
         review_messages: list[str] = []
         usage: dict[str, Any] | None = None
         turn_status = "unknown"
         turn_error: Any = None
         completed_turn_id: str | None = None
 
+        def matches_scope(params: dict[str, Any]) -> bool:
+            ev_tid = params.get("threadId") or (params.get("turn") or {}).get("threadId")
+            if ev_tid and ev_tid != thread_id:
+                return False
+            ev_turn = params.get("turnId") or (params.get("turn") or {}).get("id")
+            if target_turn_id and ev_turn and ev_turn != target_turn_id:
+                return False
+            return True
+
         while True:
-            msg = self._readline_json()
+            if self.pending_notifications:
+                msg = self.pending_notifications.popleft()
+            else:
+                msg = self._read_next_json(deadline=None)
+
             if "id" in msg and "method" in msg:
                 self._handle_server_request(msg)
                 continue
 
+            self._record_item_started(msg)
             method = msg.get("method")
             params = msg.get("params") or {}
+
+            if not matches_scope(params):
+                continue
 
             if method == "item/completed":
                 item = params.get("item") or {}
                 itype = item.get("type")
-                if itype == "agentMessage" and isinstance(item.get("text"), str):
-                    agent_messages.append(item["text"])
-                elif itype == "exitedReviewMode" and isinstance(item.get("review"), str):
+                if itype == "exitedReviewMode" and isinstance(item.get("review"), str):
                     review_messages.append(item["review"])
+                elif itype == "agentMessage" and isinstance(item.get("text"), str):
+                    text = item["text"]
+                    phase = item.get("phase")
+                    if phase == "final_answer":
+                        final_answer_messages.append(text)
+                    elif phase != "commentary":
+                        fallback_agent_messages.append(text)
             elif method == "thread/tokenUsage/updated":
                 token_usage = params.get("tokenUsage") or {}
                 if isinstance(token_usage.get("last"), dict):
                     usage = token_usage["last"]
                 elif isinstance(token_usage.get("total"), dict):
                     usage = token_usage["total"]
+            elif method == "error":
+                if not params.get("willRetry"):
+                    turn_error = params.get("error") or params
+                    turn_status = "failed"
+                    break
             elif method == "turn/completed":
                 turn = params.get("turn") or {}
                 completed_turn_id = turn.get("id")
-                if target_turn_id and completed_turn_id and completed_turn_id != target_turn_id:
-                    continue
                 turn_status = turn.get("status", "completed")
                 turn_error = turn.get("error")
                 break
-            elif method == "error" and not params.get("willRetry"):
-                turn_error = params.get("error")
 
-        chosen = agent_messages if agent_messages else review_messages
+        if is_review:
+            if review_messages:
+                text = review_messages[-1].strip()
+            elif final_answer_messages:
+                text = final_answer_messages[-1].strip()
+            elif fallback_agent_messages:
+                text = fallback_agent_messages[-1].strip()
+            else:
+                text = ""
+            if turn_status == "completed" and (
+                not text or text == "Reviewer failed to output a response."
+            ):
+                turn_status = "failed"
+                turn_error = text or "Review turn completed without producing review output."
+        else:
+            if final_answer_messages:
+                text = final_answer_messages[-1].strip()
+            elif fallback_agent_messages:
+                text = fallback_agent_messages[-1].strip()
+            else:
+                text = ""
+            if turn_status == "completed" and not text:
+                turn_status = "failed"
+                turn_error = "Turn completed without a final_answer (only commentary or empty output)."
+
         return {
             "turn_id": completed_turn_id or target_turn_id,
             "status": turn_status,
             "error": turn_error,
-            "text": "\n\n".join(m.strip() for m in chosen if m.strip()),
+            "text": text,
             "usage": usage,
         }
+
+
+def detect_review_verdict(text: str, custom_prompt: bool = False) -> str:
+    """Detect PASS/BLOCK or P0/P1 findings. Never blindly returns PASS on failure placeholders or ambiguous custom gates."""
+    cleaned = text.strip()
+    if not cleaned or cleaned == "Reviewer failed to output a response.":
+        return "ERROR"
+    for line in cleaned.splitlines():
+        norm = line.strip().strip("`*_ ").strip()
+        if re.match(r"(?i)^(?:结论|verdict)\s*[:：]\s*BLOCK\b", norm) or re.match(r"(?i)^BLOCK$", norm):
+            return "BLOCK"
+        if re.match(r"(?i)^(?:结论|verdict)\s*[:：]\s*PASS\b", norm) or re.match(r"(?i)^PASS$", norm):
+            return "PASS"
+    if re.search(r"\[P[01]\]", cleaned):
+        return "BLOCK"
+    return "UNKNOWN" if custom_prompt else "PASS"
 
 
 def build_turn_input(prompt_text: str, images: list[str]) -> list[dict[str, Any]]:
@@ -368,21 +797,102 @@ def build_turn_input(prompt_text: str, images: list[str]) -> list[dict[str, Any]
     return items
 
 
-def emit_result(meta: dict[str, Any], text: str, out_path: str | None) -> int:
+def atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def emit_result(
+    meta: dict[str, Any],
+    text: str,
+    out_path: str | None,
+    fail_on_block: bool = False,
+) -> int:
+    ok = meta.get("status") in ("completed", "ok", None) and not meta.get("error")
     if out_path:
-        p = Path(out_path).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text((text or "") + "\n", encoding="utf-8")
-        meta["output_file"] = str(p)
+        dest = Path(out_path).resolve()
+        if ok:
+            atomic_write_text(dest, (text or "") + "\n")
+            meta["output_file"] = str(dest)
+        elif text:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, failed_name = tempfile.mkstemp(prefix=f"{dest.name}.failed.", suffix=".log", dir=str(dest.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            meta["failed_output_file"] = failed_name
 
     print("=== CODEX_BRIDGE_META ===", flush=True)
     print(json.dumps(meta, ensure_ascii=False, indent=2), flush=True)
     print("=== CODEX_BRIDGE_OUTPUT ===", flush=True)
     print(text if text else "(empty output)", flush=True)
-    return 0 if meta.get("status") in ("completed", "ok", None) and not meta.get("error") else 1
+
+    if not ok:
+        return 1
+    if fail_on_block and meta.get("review_verdict") in ("BLOCK", "UNKNOWN", "ERROR"):
+        return 2
+    return 0
 
 
-def add_worker_options(p: argparse.ArgumentParser) -> None:
+def resolve_review_scope_for_custom_prompt(
+    cwd: Path, base: str | None, commit: str | None, prompt_text: str
+) -> tuple[str, dict[str, Any]]:
+    in_wt, repo_root, _ = git_worktree_info(cwd)
+    if not in_wt or repo_root is None:
+        raise SystemExit("review requires target --dir to be inside a Git working tree.")
+    if base:
+        mb = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "HEAD", base],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if mb.returncode != 0:
+            raise SystemExit(f"Failed to resolve merge-base against '{base}': {mb.stderr.strip()}")
+        base_sha = mb.stdout.strip()
+        scope_header = (
+            f"审查范围：对比基线分支 `{base}`（已解析 merge-base SHA: `{base_sha}`）到当前工作树（含已提交与未提交改动）。\n"
+            f"请执行 `git diff {base_sha}` 获取精确差异（与 Codex 原生 baseBranch 审查保持一致）。"
+        )
+        return f"{scope_header}\n\n{prompt_text}", {"mode": "custom_base", "base": base, "merge_base_sha": base_sha}
+    if commit:
+        rev = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if rev.returncode != 0:
+            raise SystemExit(f"Invalid commit '{commit}': {rev.stderr.strip()}")
+        sha = rev.stdout.strip()
+        scope_header = f"审查范围：提交 `{sha}` 引入的改动（请执行 `git show {sha}` 核实）。"
+        return f"{scope_header}\n\n{prompt_text}", {"mode": "custom_commit", "commit": sha}
+    _, dirty = git_dirty_status(repo_root)
+    files_preview = "\n".join(dirty[:50]) if dirty else "(no uncommitted changes detected)"
+    scope_header = (
+        "审查范围：当前工作区未提交的改动（staged / unstaged / untracked）。\n"
+        f"当前 `git status --porcelain` 快照：\n```\n{files_preview}\n```"
+    )
+    return f"{scope_header}\n\n{prompt_text}", {"mode": "custom_uncommitted", "dirty_count": len(dirty)}
+
+
+def add_worker_options(
+    p: argparse.ArgumentParser,
+    dir_default: str | None = ".",
+    allow_output_schema: bool = True,
+    allow_net_and_approval: bool = True,
+) -> None:
     p.add_argument(
         "--worker",
         default=os.environ.get("CODEX_BRIDGE_WORKER", "astra-standard"),
@@ -394,46 +904,107 @@ def add_worker_options(p: argparse.ArgumentParser) -> None:
         choices=EFFORTS,
         help="Reasoning effort (default: xhigh).",
     )
-    p.add_argument("--dir", default=".", help="Working directory (default: current directory).")
+    p.add_argument(
+        "--dir",
+        default=dir_default,
+        help="Working directory." + (" (default: current directory)" if dir_default else " (omit on resume to keep thread cwd)"),
+    )
     p.add_argument("--title", help="Short human-readable task title (auto-prefixed with [AGY·查/写/审]).")
+    if allow_net_and_approval:
+        net_group = p.add_mutually_exclusive_group()
+        net_group.add_argument("--offline", action="store_true", help="Disable network access inside sandbox.")
+        net_group.add_argument("--online", action="store_true", help="Explicitly enable network access inside sandbox.")
+        p.add_argument(
+            "--approval-policy",
+            choices=("on-request", "never", "untrusted"),
+            help="Override approvalPolicy (default: on-request for work; never for ask; inherited on resume).",
+        )
+        p.add_argument(
+            "--approvals-reviewer",
+            choices=("auto_review", "user"),
+            help="Who reviews approval requests when approvalPolicy != never (default: auto_review for work; inherited on resume). Use 'user' to route standard client approvals to AGY stdin.",
+        )
+        p.add_argument(
+            "--approval-timeout",
+            type=int,
+            default=180,
+            help="Seconds to wait on stdin for approval requests in 'user' reviewer mode (default: 180).",
+        )
     p.add_argument(
-        "--offline",
-        action="store_true",
-        help="Disable network access inside the sandbox (default enables network for ask/work/resume).",
-    )
-    p.add_argument(
-        "--approval-policy",
-        choices=("on-request", "never", "untrusted"),
-        help="Override approvalPolicy (default: on-request + auto_review for work/resume; never for ask/review).",
-    )
-    p.add_argument(
-        "--approval-timeout",
+        "--rpc-timeout",
         type=int,
-        default=180,
-        help="Seconds to wait on stdin for escalated approval before auto-declining (default: 180).",
+        default=60,
+        help="Seconds to wait for control RPC responses such as initialize/thread/start (default: 60).",
     )
     p.add_argument("--prompt", help="Inline prompt text (or '-' for stdin).")
-    p.add_argument("--prompt-file", help="Path to a file containing the prompt (recommended so stdin stays free for approvals).")
-    p.add_argument("--out", help="Optional path to save the final agent message.")
-    p.add_argument("--output-schema", help="Optional JSON Schema file to constrain final output.")
+    p.add_argument("--prompt-file", help="Path to a file containing the prompt (recommended).")
+    p.add_argument("--out", help="Optional path to atomically save final agent message on success.")
+    if allow_output_schema:
+        p.add_argument("--output-schema", help="Optional JSON Schema file to constrain final output.")
+
+
+def render_thread_transcript(thread: dict[str, Any], full: bool = False) -> str:
+    lines: list[str] = [
+        f"# {thread.get('name') or thread.get('id')}",
+        f"- thread_id: {thread.get('id')}",
+        f"- cwd: {thread.get('cwd')}",
+        f"- source: {thread.get('source')}",
+        f"- view: {'full (commands, edits, media, messages)' if full else 'text-only (pass --full for commands & edits)'}",
+        "",
+    ]
+    for idx, turn in enumerate(thread.get("turns") or [], 1):
+        lines.append(f"## Turn {idx} ({turn.get('status')})")
+        for item in turn.get("items") or []:
+            itype = item.get("type")
+            if itype == "userMessage":
+                parts: list[str] = []
+                for c in item.get("content") or []:
+                    ctype = c.get("type")
+                    if ctype == "text":
+                        parts.append(c.get("text", ""))
+                    elif full and ctype in ("localImage", "image"):
+                        parts.append(f"[{ctype}: {c.get('path') or c.get('url') or c.get('fileId')}]")
+                lines.append("**User:**\n" + "\n".join(parts).strip() + "\n")
+            elif itype == "agentMessage":
+                phase = item.get("phase")
+                tag = f" ({phase})" if full and phase else ""
+                lines.append(f"**Codex{tag}:**\n" + (item.get("text") or "").strip() + "\n")
+            elif itype == "exitedReviewMode":
+                lines.append("**Codex Review:**\n" + (item.get("review") or "").strip() + "\n")
+            elif full and itype == "commandExecution":
+                cmd = item.get("command") or ""
+                rc = item.get("exitCode")
+                out = (item.get("aggregatedOutput") or "").strip()
+                if len(out) > 800:
+                    out = out[:800] + "\n…(truncated)"
+                lines.append(f"**Command (exit={rc}):** `{cmd}`\n```\n{out}\n```\n")
+            elif full and itype == "fileChange":
+                changes = item.get("changes") or []
+                summary = ", ".join(
+                    str(ch.get("path") or ch.get("file") or "?")
+                    for ch in changes
+                    if isinstance(ch, dict)
+                )
+                lines.append(f"**FileChange ({item.get('status')}):** {summary or json.dumps(changes, ensure_ascii=False)[:300]}\n")
+    return "\n".join(lines).strip()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="codex-bridge",
-        description="Official Codex app-server JSON-RPC bridge for neon-gpt-orchestrator.",
+        description="Official Codex app-server JSON-RPC v2 bridge for neon-gpt-orchestrator.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ask = sub.add_parser("ask", help="Read-only codebase grounding or blind dual-track inquiry.")
     add_worker_options(p_ask)
 
-    p_work = sub.add_parser("work", help="Workspace-write code execution (on-request + auto_review).")
+    p_work = sub.add_parser("work", help="Workspace-write code execution (default: on-request + auto_review).")
     add_worker_options(p_work)
     p_work.add_argument(
         "--worktree",
         action="store_true",
-        help="Create an isolated Git worktree for parallel write workers.",
+        help="Create an isolated Git worktree under ~/.cache/agy-worktrees for parallel write workers.",
     )
     p_work.add_argument(
         "--image",
@@ -442,8 +1013,8 @@ def main() -> int:
         help="Attach UI mockup/screenshot file(s) (repeatable).",
     )
 
-    p_resume = sub.add_parser("resume", help="Continue an existing thread by --thread-id.")
-    add_worker_options(p_resume)
+    p_resume = sub.add_parser("resume", help="Continue an existing thread by --thread-id (inherits thread policies unless overridden).")
+    add_worker_options(p_resume, dir_default=None)
     p_resume.add_argument("--thread-id", required=True, help="Thread UUID to resume.")
     p_resume.add_argument(
         "--sandbox",
@@ -457,23 +1028,30 @@ def main() -> int:
         help="Attach image file(s) to the follow-up turn (repeatable).",
     )
 
-    p_review = sub.add_parser("review", help="Fresh-session non-interactive code review.")
-    add_worker_options(p_review)
+    p_review = sub.add_parser("review", help="Fresh-session non-interactive code review (read-only offline; follows global worker).")
+    add_worker_options(p_review, allow_output_schema=False, allow_net_and_approval=False)
     scope = p_review.add_mutually_exclusive_group()
     scope.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes (default).")
     scope.add_argument("--base", help="Review diff against a base branch.")
     scope.add_argument("--commit", help="Review a specific commit SHA.")
+    p_review.add_argument(
+        "--fail-on-block",
+        action="store_true",
+        help="Exit with code 2 when the review verdict is BLOCK (useful for automated CI/PR gates).",
+    )
 
-    p_list = sub.add_parser("list", help="List historical Codex threads (for cross-session lookup).")
-    p_list.add_argument("--dir", help="Filter threads by exact workspace directory.")
+    p_list = sub.add_parser("list", help="List historical Codex threads (paginated; supports --only-agy and worktree matching).")
+    p_list.add_argument("--dir", help="Filter threads by workspace directory (includes linked Git worktrees if inside a repo).")
     p_list.add_argument("--only-agy", action="store_true", help="Only show [AGY...] prefixed threads.")
     p_list.add_argument("--search", help="Optional substring filter.")
-    p_list.add_argument("--limit", type=int, default=20, help="Max threads to list (default: 20).")
-    p_list.add_argument("--archived", action="store_true", help="Include archived threads instead of active.")
+    p_list.add_argument("--limit", type=int, default=20, help="Max threads to return (default: 20).")
+    p_list.add_argument("--archived", action="store_true", help="List archived threads instead of active.")
 
-    p_show = sub.add_parser("show", help="Read full conversation turns of a historical thread.")
+    p_show = sub.add_parser("show", help="Read conversation turns of a historical thread.")
     p_show.add_argument("--thread-id", required=True, help="Thread UUID to inspect.")
-    p_show.add_argument("--out", help="Optional path to save the transcript.")
+    p_show.add_argument("--full", action="store_true", help="Include command executions, file changes, and image attachments.")
+    p_show.add_argument("--json", action="store_true", dest="as_json", help="Print raw thread JSON.")
+    p_show.add_argument("--out", help="Optional path to atomically save output.")
 
     p_rename = sub.add_parser("rename", help="Rename a thread via official thread/name/set.")
     p_rename.add_argument("--thread-id", required=True, help="Thread UUID.")
@@ -487,58 +1065,66 @@ def main() -> int:
 
     if args.command == "list":
         with AppServerClient(codex_bin) as client:
-            params: dict[str, Any] = {"limit": max(args.limit, 50) if args.only_agy else args.limit}
+            cwd_filter: set[str] | None = None
+            base_params: dict[str, Any] = {"limit": 50}
             if args.dir:
-                params["cwd"] = str(Path(args.dir).resolve())
+                resolved = Path(args.dir).resolve()
+                in_wt, repo_root, _ = git_worktree_info(resolved)
+                if in_wt and repo_root is not None:
+                    cwd_filter = list_repo_worktree_roots(repo_root)
+                    cwd_filter.add(str(resolved))
+                else:
+                    base_params["cwd"] = str(resolved)
             if args.search:
-                params["searchTerm"] = args.search
+                base_params["searchTerm"] = args.search
             if args.archived:
-                params["archived"] = True
-            res = client.call("thread/list", params)
-            rows = res.get("data") or []
-            if args.only_agy:
-                rows = [r for r in rows if (r.get("name") or "").startswith("[AGY")]
-            rows = rows[: args.limit]
-            summary = [
-                {
-                    "thread_id": r.get("id"),
-                    "name": r.get("name") or r.get("preview") or "",
-                    "cwd": r.get("cwd"),
-                    "source": r.get("source"),
-                    "updated_at": r.get("updatedAt"),
-                }
-                for r in rows
-            ]
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
+                base_params["archived"] = True
+
+            matched: list[dict[str, Any]] = []
+            cursor: str | None = None
+            pages = 0
+            while len(matched) < args.limit and pages < 200:
+                pages += 1
+                params = dict(base_params)
+                if cursor:
+                    params["cursor"] = cursor
+                res = client.call("thread/list", params)
+                rows = res.get("data") or []
+                for r in rows:
+                    if args.only_agy and not (r.get("name") or "").startswith("[AGY"):
+                        continue
+                    if cwd_filter is not None:
+                        rcwd = str(Path(r.get("cwd") or "").resolve()) if r.get("cwd") else ""
+                        if not any(rcwd == root or rcwd.startswith(root + os.sep) for root in cwd_filter):
+                            continue
+                    matched.append(
+                        {
+                            "thread_id": r.get("id"),
+                            "name": r.get("name") or r.get("preview") or "",
+                            "cwd": r.get("cwd"),
+                            "source": r.get("source"),
+                            "updated_at": r.get("updatedAt"),
+                        }
+                    )
+                    if len(matched) >= args.limit:
+                        break
+                cursor = res.get("nextCursor")
+                if not cursor or not rows:
+                    break
+            print(json.dumps(matched, ensure_ascii=False, indent=2))
             return 0
 
     if args.command == "show":
         with AppServerClient(codex_bin) as client:
             res = client.call("thread/read", {"threadId": args.thread_id, "includeTurns": True})
             thread = res.get("thread") or {}
-            lines: list[str] = [
-                f"# {thread.get('name') or thread.get('id')}",
-                f"- thread_id: {thread.get('id')}",
-                f"- cwd: {thread.get('cwd')}",
-                f"- source: {thread.get('source')}",
-                "",
-            ]
-            for idx, turn in enumerate(thread.get("turns") or [], 1):
-                lines.append(f"## Turn {idx} ({turn.get('status')})")
-                for item in turn.get("items") or []:
-                    itype = item.get("type")
-                    if itype == "userMessage":
-                        parts = [
-                            c.get("text", "")
-                            for c in (item.get("content") or [])
-                            if c.get("type") == "text"
-                        ]
-                        lines.append("**User:**\n" + "\n".join(parts).strip() + "\n")
-                    elif itype == "agentMessage":
-                        lines.append("**Codex:**\n" + (item.get("text") or "").strip() + "\n")
-                    elif itype == "exitedReviewMode":
-                        lines.append("**Codex Review:**\n" + (item.get("review") or "").strip() + "\n")
-            transcript = "\n".join(lines).strip()
+            if args.as_json:
+                text = json.dumps(thread, ensure_ascii=False, indent=2)
+                if args.out:
+                    atomic_write_text(Path(args.out).resolve(), text + "\n")
+                print(text)
+                return 0
+            transcript = render_thread_transcript(thread, full=args.full)
             return emit_result(
                 {"status": "ok", "thread_id": thread.get("id"), "name": thread.get("name")},
                 transcript,
@@ -557,222 +1143,302 @@ def main() -> int:
             print(json.dumps({"status": "ok", "archived_thread_id": args.thread_id}, ensure_ascii=False))
             return 0
 
+    # Execution commands: ask, work, resume, review
     worker_label, model, tier = resolve_worker(args.worker)
-    cwd = Path(args.dir).resolve()
     prompt_text, stdin_consumed = read_prompt(args.prompt, args.prompt_file)
+    if args.command in ("ask", "work", "resume") and not prompt_text:
+        raise SystemExit(f"{args.command} requires --prompt or --prompt-file.")
+
     output_schema_obj: Any = None
-    if args.output_schema:
+    if getattr(args, "output_schema", None):
         output_schema_obj = json.loads(Path(args.output_schema).read_text(encoding="utf-8"))
+
+    cwd = Path(args.dir).resolve() if args.dir else Path.cwd().resolve()
+
+    # Validate git repo for review BEFORE spawning app-server (prevents upstream error-only hangs)
+    review_target: dict[str, Any] | None = None
+    review_scope_meta: dict[str, Any] | None = None
+    if args.command == "review":
+        in_wt, repo_root, _ = git_worktree_info(cwd)
+        if not in_wt or repo_root is None:
+            raise SystemExit("review requires target --dir to be inside a Git working tree.")
+        if prompt_text:
+            custom_instructions, review_scope_meta = resolve_review_scope_for_custom_prompt(
+                cwd, args.base, args.commit, prompt_text
+            )
+            review_target = {"type": "custom", "instructions": custom_instructions}
+        elif args.base:
+            review_target = {"type": "baseBranch", "branch": args.base}
+            review_scope_meta = {"mode": "native_baseBranch", "base": args.base}
+        elif args.commit:
+            review_target = {"type": "commit", "sha": args.commit}
+            review_scope_meta = {"mode": "native_commit", "commit": args.commit}
+        else:
+            review_target = {"type": "uncommittedChanges"}
+            review_scope_meta = {"mode": "native_uncommittedChanges"}
 
     config_overrides = [
         f'model="{model}"',
         f'service_tier="{tier}"',
         f'model_reasoning_effort="{args.effort}"',
     ]
+    if args.command == "review":
+        config_overrides.append(f'review_model="{model}"')
 
-    worktree_info: dict[str, str] | None = None
+    worktree_info: dict[str, Any] | None = None
     if args.command == "work" and args.worktree:
-        wt_path, wt_branch = create_isolated_worktree(cwd)
-        cwd = wt_path
-        worktree_info = {"worktree_path": str(wt_path), "branch": wt_branch}
+        worktree_info = create_isolated_worktree(cwd)
+        cwd = Path(worktree_info["worktree_cwd"])
 
-    with AppServerClient(
-        codex_bin,
-        config_overrides=config_overrides,
-        approval_timeout=args.approval_timeout,
-        stdin_consumed=stdin_consumed,
-    ) as client:
-        if args.command in ("ask", "work"):
-            if not prompt_text:
-                raise SystemExit(f"{args.command} requires --prompt or --prompt-file.")
-            sandbox = "read-only" if args.command == "ask" else "workspace-write"
-            approval_policy = args.approval_policy or ("never" if args.command == "ask" else "on-request")
-            network_on = not args.offline
-            sandbox_policy: dict[str, Any] = (
-                {"type": "readOnly", "networkAccess": network_on}
-                if args.command == "ask"
-                else {"type": "workspaceWrite", "networkAccess": network_on, "writableRoots": [str(cwd)]}
-            )
-            start_params: dict[str, Any] = {
-                "cwd": str(cwd),
-                "model": model,
-                "serviceTier": tier,
-                "sandbox": sandbox,
-                "approvalPolicy": approval_policy,
-                "ephemeral": False,
-            }
-            if approval_policy != "never":
-                start_params["approvalsReviewer"] = "auto_review"
-
-            t_res = client.call("thread/start", start_params)
-            tid = t_res["thread"]["id"]
-            tname = format_thread_name(args.command, args.title, prompt_text)
-            client.call("thread/name/set", {"threadId": tid, "name": tname})
-
-            images = getattr(args, "image", []) or []
-            turn_params: dict[str, Any] = {
-                "threadId": tid,
-                "model": model,
-                "serviceTier": tier,
-                "effort": args.effort,
-                "approvalPolicy": approval_policy,
-                "sandboxPolicy": sandbox_policy,
-                "input": build_turn_input(prompt_text, images),
-            }
-            if approval_policy != "never":
-                turn_params["approvalsReviewer"] = "auto_review"
-            if output_schema_obj is not None:
-                turn_params["outputSchema"] = output_schema_obj
-
-            turn_res = client.call("turn/start", turn_params)
-            turn_id = turn_res["turn"]["id"]
-            result = client.wait_for_turn_completion(turn_id)
-
-            meta: dict[str, Any] = {
-                "command": args.command,
-                "worker": worker_label,
-                "model": model,
-                "service_tier": tier,
-                "effort": args.effort,
-                "approval_policy": approval_policy,
-                "thread_id": tid,
-                "thread_name": tname,
-                "cwd": str(cwd),
-                "status": result["status"],
-                "error": result["error"],
-                "usage": result["usage"],
-            }
-            if worktree_info:
-                meta["worktree"] = worktree_info
-            return emit_result(meta, result["text"], args.out)
-
-        if args.command == "resume":
-            if not prompt_text:
-                raise SystemExit("resume requires --prompt or --prompt-file.")
-            approval_policy = args.approval_policy or "on-request"
-            resume_params: dict[str, Any] = {
-                "threadId": args.thread_id,
-                "model": model,
-                "serviceTier": tier,
-                "approvalPolicy": approval_policy,
-            }
-            if approval_policy != "never":
-                resume_params["approvalsReviewer"] = "auto_review"
-            if args.sandbox:
-                resume_params["sandbox"] = args.sandbox
-            r_res = client.call("thread/resume", resume_params)
-            tid = r_res["thread"]["id"]
-            if args.title:
-                client.call("thread/name/set", {"threadId": tid, "name": args.title})
-
-            images = getattr(args, "image", []) or []
-            network_on = not args.offline
-            effective_sb = args.sandbox
-            if not effective_sb:
-                sb_obj = r_res.get("sandbox")
-                if isinstance(sb_obj, dict):
-                    effective_sb = "read-only" if sb_obj.get("type") == "readOnly" else "workspace-write"
-                elif isinstance(sb_obj, str):
-                    effective_sb = sb_obj
+    try:
+        with AppServerClient(
+            codex_bin,
+            config_overrides=config_overrides,
+            approval_timeout=getattr(args, "approval_timeout", 180),
+            rpc_timeout=args.rpc_timeout,
+            stdin_consumed=stdin_consumed,
+        ) as client:
+            if args.command in ("ask", "work"):
+                assert prompt_text is not None
+                sandbox = "read-only" if args.command == "ask" else "workspace-write"
+                approval_policy = args.approval_policy or ("never" if args.command == "ask" else "on-request")
+                reviewer = args.approvals_reviewer or ("auto_review" if approval_policy != "never" else None)
+                network_on = not args.offline
+                if args.command == "ask":
+                    sandbox_policy: dict[str, Any] = {"type": "readOnly", "networkAccess": network_on}
                 else:
-                    effective_sb = "workspace-write"
-            resume_cwd = r_res.get("cwd") or str(cwd)
-            resume_sb_policy: dict[str, Any] = (
-                {"type": "readOnly", "networkAccess": network_on}
-                if effective_sb == "read-only"
-                else {"type": "workspaceWrite", "networkAccess": network_on, "writableRoots": [resume_cwd]}
-            )
-            turn_params = {
-                "threadId": tid,
-                "model": model,
-                "serviceTier": tier,
-                "effort": args.effort,
-                "approvalPolicy": approval_policy,
-                "sandboxPolicy": resume_sb_policy,
-                "input": build_turn_input(prompt_text, images),
-            }
-            if approval_policy != "never":
-                turn_params["approvalsReviewer"] = "auto_review"
-            if output_schema_obj is not None:
-                turn_params["outputSchema"] = output_schema_obj
+                    writable_root = worktree_info["worktree_root"] if worktree_info else str(cwd)
+                    sandbox_policy = {
+                        "type": "workspaceWrite",
+                        "networkAccess": network_on,
+                        "writableRoots": [writable_root],
+                    }
 
-            turn_res = client.call("turn/start", turn_params)
-            turn_id = turn_res["turn"]["id"]
-            result = client.wait_for_turn_completion(turn_id)
-
-            meta = {
-                "command": "resume",
-                "worker": worker_label,
-                "model": model,
-                "service_tier": tier,
-                "effort": args.effort,
-                "approval_policy": approval_policy,
-                "thread_id": tid,
-                "thread_name": r_res["thread"].get("name"),
-                "status": result["status"],
-                "error": result["error"],
-                "usage": result["usage"],
-            }
-            return emit_result(meta, result["text"], args.out)
-
-        if args.command == "review":
-            approval_policy = args.approval_policy or "never"
-            t_res = client.call(
-                "thread/start",
-                {
+                start_params: dict[str, Any] = {
                     "cwd": str(cwd),
                     "model": model,
                     "serviceTier": tier,
-                    "sandbox": "read-only",
+                    "sandbox": sandbox,
                     "approvalPolicy": approval_policy,
                     "ephemeral": False,
-                },
-            )
-            tid = t_res["thread"]["id"]
-            default_label = (
-                f"base:{args.base}" if args.base else f"commit:{args.commit[:8]}" if args.commit else "未提交改动审查"
-            )
-            tname = format_thread_name("review", args.title or default_label, prompt_text)
-            client.call("thread/name/set", {"threadId": tid, "name": tname})
-
-            if prompt_text:
-                scope_hint = (
-                    f"审查范围：对比分支 `{args.base}` 的改动。"
-                    if args.base
-                    else f"审查范围：提交 `{args.commit}` 的改动。"
-                    if args.commit
-                    else "审查范围：当前工作区未提交的改动（staged/unstaged/untracked）。"
-                )
-                target: dict[str, Any] = {
-                    "type": "custom",
-                    "instructions": f"{scope_hint}\n\n{prompt_text}",
                 }
-            elif args.base:
-                target = {"type": "baseBranch", "branch": args.base}
-            elif args.commit:
-                target = {"type": "commit", "sha": args.commit}
-            else:
-                target = {"type": "uncommittedChanges"}
+                if reviewer:
+                    start_params["approvalsReviewer"] = reviewer
 
-            rev_res = client.call("review/start", {"threadId": tid, "target": target})
-            turn_id = rev_res.get("turn", {}).get("id")
-            result = client.wait_for_turn_completion(turn_id)
+                t_res = client.call("thread/start", start_params)
+                tid = t_res["thread"]["id"]
+                tname = format_thread_name(args.command, args.title, prompt_text)
+                client.call("thread/name/set", {"threadId": tid, "name": tname})
 
-            meta = {
-                "command": "review",
-                "worker": worker_label,
-                "model": model,
-                "service_tier": tier,
-                "effort": args.effort,
-                "approval_policy": approval_policy,
-                "thread_id": tid,
-                "thread_name": tname,
-                "cwd": str(cwd),
-                "status": result["status"],
-                "error": result["error"],
-                "usage": result["usage"],
-            }
-            return emit_result(meta, result["text"], args.out)
+                images = getattr(args, "image", []) or []
+                turn_params: dict[str, Any] = {
+                    "threadId": tid,
+                    "model": model,
+                    "serviceTier": tier,
+                    "effort": args.effort,
+                    "approvalPolicy": approval_policy,
+                    "sandboxPolicy": sandbox_policy,
+                    "input": build_turn_input(prompt_text, images),
+                }
+                if reviewer:
+                    turn_params["approvalsReviewer"] = reviewer
+                if output_schema_obj is not None:
+                    turn_params["outputSchema"] = output_schema_obj
+
+                turn_res = client.call("turn/start", turn_params)
+                turn_id = turn_res["turn"]["id"]
+                result = client.wait_for_turn_completion(tid, turn_id, is_review=False)
+
+                meta: dict[str, Any] = {
+                    "command": args.command,
+                    "worker": worker_label,
+                    "model": t_res.get("model") or model,
+                    "service_tier": t_res.get("serviceTier") or tier,
+                    "effort": args.effort,
+                    "approval_policy": t_res.get("approvalPolicy") or approval_policy,
+                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    "effective": {
+                        "model": t_res.get("model"),
+                        "service_tier": t_res.get("serviceTier"),
+                        "reasoning_effort": t_res.get("reasoningEffort"),
+                        "approval_policy": t_res.get("approvalPolicy"),
+                        "approvals_reviewer": t_res.get("approvalsReviewer"),
+                    },
+                    "thread_id": tid,
+                    "thread_name": tname,
+                    "cwd": t_res.get("cwd") or str(cwd),
+                    "status": result["status"],
+                    "error": result["error"],
+                    "usage": result["usage"],
+                }
+                if worktree_info:
+                    meta["worktree"] = worktree_info
+                return emit_result(meta, result["text"], args.out)
+
+            if args.command == "resume":
+                assert prompt_text is not None
+                resume_params: dict[str, Any] = {
+                    "threadId": args.thread_id,
+                    "model": model,
+                    "serviceTier": tier,
+                }
+                if args.dir is not None:
+                    resume_params["cwd"] = str(cwd)
+                if args.sandbox is not None:
+                    resume_params["sandbox"] = args.sandbox
+                if args.approval_policy is not None:
+                    resume_params["approvalPolicy"] = args.approval_policy
+                if args.approvals_reviewer is not None:
+                    resume_params["approvalsReviewer"] = args.approvals_reviewer
+
+                r_res = client.call("thread/resume", resume_params)
+                tid = r_res["thread"]["id"]
+                effective_name = r_res["thread"].get("name")
+                if args.title:
+                    effective_name = preserve_agy_prefix(args.title, effective_name)
+                    client.call("thread/name/set", {"threadId": tid, "name": effective_name})
+
+                effective_cwd = r_res.get("cwd") or str(cwd)
+                images = getattr(args, "image", []) or []
+                turn_params = {
+                    "threadId": tid,
+                    "model": model,
+                    "serviceTier": tier,
+                    "effort": args.effort,
+                    "input": build_turn_input(prompt_text, images),
+                }
+                if args.dir is not None:
+                    turn_params["cwd"] = effective_cwd
+                if args.approval_policy is not None:
+                    turn_params["approvalPolicy"] = args.approval_policy
+                if args.approvals_reviewer is not None:
+                    turn_params["approvalsReviewer"] = args.approvals_reviewer
+
+                if args.sandbox is not None or args.offline or args.online:
+                    cur_sb = r_res.get("sandbox")
+                    cur_sb_dict = dict(cur_sb) if isinstance(cur_sb, dict) else {}
+                    if args.sandbox == "read-only":
+                        new_sb: dict[str, Any] = {"type": "readOnly"}
+                        if "networkAccess" in cur_sb_dict and isinstance(cur_sb_dict["networkAccess"], bool):
+                            new_sb["networkAccess"] = cur_sb_dict["networkAccess"]
+                    elif args.sandbox == "workspace-write":
+                        new_sb = {
+                            "type": "workspaceWrite",
+                            "writableRoots": cur_sb_dict.get("writableRoots") or [effective_cwd],
+                        }
+                        if "networkAccess" in cur_sb_dict and isinstance(cur_sb_dict["networkAccess"], bool):
+                            new_sb["networkAccess"] = cur_sb_dict["networkAccess"]
+                        for k in ("excludeSlashTmp", "excludeTmpdirEnvVar"):
+                            if k in cur_sb_dict:
+                                new_sb[k] = cur_sb_dict[k]
+                    else:
+                        sb_type = cur_sb_dict.get("type")
+                        if (args.offline or args.online) and sb_type not in ("readOnly", "workspaceWrite"):
+                            raise SystemExit(
+                                f"Cannot toggle --offline/--online on thread with sandbox type '{sb_type}' without passing --sandbox read-only|workspace-write."
+                            )
+                        new_sb = cur_sb_dict or {"type": "workspaceWrite", "writableRoots": [effective_cwd]}
+
+                    if args.offline and new_sb.get("type") in ("readOnly", "workspaceWrite"):
+                        new_sb["networkAccess"] = False
+                    elif args.online and new_sb.get("type") in ("readOnly", "workspaceWrite"):
+                        new_sb["networkAccess"] = True
+                    turn_params["sandboxPolicy"] = new_sb
+
+                if output_schema_obj is not None:
+                    turn_params["outputSchema"] = output_schema_obj
+
+                turn_res = client.call("turn/start", turn_params)
+                turn_id = turn_res["turn"]["id"]
+                result = client.wait_for_turn_completion(tid, turn_id, is_review=False)
+
+                meta = {
+                    "command": "resume",
+                    "worker": worker_label,
+                    "model": r_res.get("model") or model,
+                    "service_tier": r_res.get("serviceTier") or tier,
+                    "effort": args.effort,
+                    "approval_policy": r_res.get("approvalPolicy"),
+                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    "effective": {
+                        "model": r_res.get("model"),
+                        "service_tier": r_res.get("serviceTier"),
+                        "reasoning_effort": r_res.get("reasoningEffort"),
+                        "approval_policy": r_res.get("approvalPolicy"),
+                        "approvals_reviewer": r_res.get("approvalsReviewer"),
+                    },
+                    "thread_id": tid,
+                    "thread_name": effective_name,
+                    "cwd": effective_cwd,
+                    "status": result["status"],
+                    "error": result["error"],
+                    "usage": result["usage"],
+                }
+                return emit_result(meta, result["text"], args.out)
+
+            if args.command == "review":
+                assert review_target is not None
+                t_res = client.call(
+                    "thread/start",
+                    {
+                        "cwd": str(cwd),
+                        "model": model,
+                        "serviceTier": tier,
+                        "sandbox": "read-only",
+                        "approvalPolicy": "never",
+                        "ephemeral": False,
+                    },
+                )
+                tid = t_res["thread"]["id"]
+                default_label = (
+                    f"base:{args.base}"
+                    if args.base
+                    else f"commit:{args.commit[:8]}"
+                    if args.commit
+                    else "未提交改动审查"
+                )
+                tname = format_thread_name("review", args.title or default_label, prompt_text)
+                client.call("thread/name/set", {"threadId": tid, "name": tname})
+
+                rev_res = client.call("review/start", {"threadId": tid, "target": review_target})
+                turn_id = (rev_res.get("turn") or {}).get("id")
+                review_tid = rev_res.get("reviewThreadId") or tid
+                result = client.wait_for_turn_completion(review_tid, turn_id, is_review=True)
+                verdict = (
+                    detect_review_verdict(result["text"], custom_prompt=bool(prompt_text))
+                    if result["status"] == "completed"
+                    else "ERROR"
+                )
+
+                meta = {
+                    "command": "review",
+                    "worker": worker_label,
+                    "model": model,
+                    "service_tier": t_res.get("serviceTier") or tier,
+                    "effort": args.effort,
+                    "approval_policy": "never",
+                    "requested": {"model": model, "service_tier": tier, "effort": args.effort},
+                    "effective": {
+                        "model": t_res.get("model"),
+                        "service_tier": t_res.get("serviceTier"),
+                        "reasoning_effort": t_res.get("reasoningEffort"),
+                        "review_model_override": model,
+                    },
+                    "review_scope": review_scope_meta,
+                    "review_verdict": verdict,
+                    "thread_id": tid,
+                    "thread_name": tname,
+                    "cwd": t_res.get("cwd") or str(cwd),
+                    "status": result["status"],
+                    "error": result["error"],
+                    "usage": result["usage"],
+                }
+                return emit_result(meta, result["text"], args.out, fail_on_block=args.fail_on_block)
+
+    except BaseException:
+        if worktree_info:
+            cleanup_unmodified_worktree(worktree_info)
+        raise
 
     raise SystemExit(f"Unknown command: {args.command}")
 

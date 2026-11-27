@@ -6,13 +6,14 @@ description: >-
   turn on this skill by name. Outside explicit user invocation, DO NOT load or
   activate this skill on your own under any circumstance, even if the user
   mentions GPT, Codex, delegation, or code review.
+disable-model-invocation: true
 ---
 
 # Neon + GPT 元协作框架（管做分离版）
 
 本 Skill 定义 **Gemini 4 Neon（主控）** 与 **GPT / Codex（执行与审计）** 在真实、杂乱日常工作项中的 **Meta 级分工边界、路由决策、反问门控与 `codex-bridge` 调用规范**。
 
-> 标准交接模板见 [templates.md](./references/templates.md)，统一调用脚本见 [codex-bridge](./scripts/codex-bridge)。
+> 标准交接模板见 [templates.md](./references/templates.md)，统一调用脚本位于**当前 `SKILL.md` 同级目录下的 `scripts/codex-bridge`**（调用时务必基于已加载的 `SKILL.md` 绝对路径定位 `scripts/codex-bridge`，并将业务项目路径传给 `--dir`）。
 
 ---
 
@@ -33,20 +34,20 @@ description: >-
 - **默认全局 Worker**：`6.2 Astra Standard`（`--worker astra-standard`）
 - **默认思考强度**：`xhigh`（`--effort xhigh`，无论 Astra 还是 Sol 均默认 `xhigh`）
 
-### 支持的预设映射（传给 `codex-bridge`）
+### 支持的预设映射（对齐本机 `codex-cli 0.172.0` 模型目录）
 
 | 用户说法 | `--worker` 参数 | 底层模型 | `service_tier` | 默认 `--effort` |
 | :--- | :--- | :--- | :--- | :--- |
 | `6.2 Astra Standard`（默认） | `astra-standard` | `gpt-6.2-astra` | `default` | `xhigh` |
-| `6.2 Astra Fast` | `astra-fast` | `gpt-6.2-astra` | `fast` | `xhigh` |
-| `6.2 Astra UltraFast` | `astra-ultrafast` | `gpt-6.2-astra` | `ultrafast` | `xhigh` |
+| `6.2 Astra Fast` | `astra-fast` | `gpt-6.2-astra` | `fast`（priority） | `xhigh` |
 | `6.2 Sol Standard` | `sol-standard` | `gpt-6.2-sol` | `default` | `xhigh` |
-| `6.2 Sol Fast` | `sol-fast` | `gpt-6.2-sol` | `fast` | `xhigh` |
+| `6.2 Sol Fast` | `sol-fast` | `gpt-6.2-sol` | `fast`（priority） | `xhigh` |
 | `6.2 Sol UltraFast` | `sol-ultrafast` | `gpt-6.2-sol` | `ultrafast` | `xhigh` |
 | 自定义 | `<model>:<tier>` | 自定义 | 自定义 | 跟随当前全局 |
 
-- **思考强度可随时切换**：`low` / `medium` / `high` / `xhigh`。
-- **切换回执规范**：用户在开头或中途切换任意一项时，用一句话确认当前生效组合（例如：`已切换全局配置：Worker = 6.2 Sol Fast，思考强度 = xhigh，后续摸底、施工与审查统一生效。`）。
+> 注：`gpt-6.2-astra` 不支持 `ultrafast`（仅 `gpt-6.2-sol` 支持 `ultrafast`）。思考强度支持 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`，默认 `xhigh`。
+
+- **切换回执规范**：用户在开头或中途切换任意一项时，用一句话确认当前生效组合（例如：`已切换本对话全局配置：Worker = 6.2 Sol Fast，思考强度 = high，后续摸底、施工与审查统一生效。`）。
 
 ---
 
@@ -82,8 +83,8 @@ description: >-
 2. **产出 Spec / 原型**：
    - 写清目标、精确范围、接口/行为契约、可执行验收标准与禁区；
    - **前端/UI 任务**：Neon 前置消化全部审美决策——给清布局层级、Design Token、完整状态（默认/加载/空态/报错）及**最终定稿文案**，复杂页面附低成本原型图或静态草图（通过 `--image` 传入），让 GPT 严谨还原。
-3. **派活执行**：通过 `codex-bridge work` 派发；需要定向返工时用 `codex-bridge resume --thread-id <UUID>` 复用同一施工上下文。
-4. **并行写代码隔离铁律**：单路串行默认直接在目标目录 `-s workspace-write` 施工；**只要同时启动多个写代码 Worker，必须保证互不影响**——Git 仓库强制加 `--worktree` 隔离（验收后合并），非 Git 仓库严格限定无交集子目录。
+3. **派活执行**：通过 `codex-bridge work` 派发（默认 `workspaceWrite` 可联网沙箱 + `on-request` + `auto_review`）；需要定向返工时用 `codex-bridge resume --thread-id <UUID>` 复用同一施工上下文（未传参数自动继承原线程目录与权限）。
+4. **并行写代码隔离铁律**：单路串行默认直接在目标目录施工；**只要同时启动多个写代码 Worker，必须保证互不影响**——Git 仓库强制加 `--worktree`（在 `~/.cache/agy-worktrees/` 下建立独立分支与沙箱根，自动保留子目录路径，验收后合回并清理），非 Git 仓库严格限定无交集子目录。
 
 ### 模式 3：双路盲测并行（高杠杆节点 · 按需触发）
 - **边界**：仅用于**不可逆/高成本决策**（整体架构、数据表/存储、长期外部依赖、核心范式重构）或**根因不明的疑难故障**。
@@ -92,10 +93,11 @@ description: >-
 ### 模式 4：双维验收 + 审美兜底接管（收尾闭环）
 1. **工程轴（客观命令 + 独立审查，审“做稳没”）**：
    - 必须真实运行构建、类型检查、Lint 与测试，严禁仅凭 Neon 肉眼读 diff 通过；
-   - 用 `codex-bridge review`（新鲜 `--ephemeral` 会话，统一跟随当前全局 Worker 与思考强度）只看 diff 审查：
+   - 用 `codex-bridge review`（新建持久化审查线程，同步覆写 `review_model` 保证跟随当前全局 Worker 与思考强度）只看 diff 审查：
      - **免审**：纯文档/注释/纯文案/极小可秒回滚样式调整；
      - **常规审 / 高危审（最多 2 轮）**：所有功能 PR、多文件联动改动，以及涉及**钱/计费、权限/登录鉴权、删数据/迁移、对外发消息、密钥/核心配置**的任何改动；
      - **分级拦截**：只有能说明触发路径的实质事故风险（算错钱、丢数据、越权、崩溃、发错消息）才挡合并；风格洁癖与极端巧合降级为建议；2 轮未收敛直接交给人拍板。
+     - 需作为自动化门禁时可加 `--fail-on-block`（裁决为 `BLOCK` 时返回退出码 `2`）。
 2. **产品/体验轴（Neon 亲自验，审“做对没、好不好看”）**：
    - 对照 Spec 核对功能闭环、文案与真实渲染效果（桌面/手机、深浅色、异常态）。
 3. **审美/手感兜底接管（Fallback Takeover）**：
@@ -103,42 +105,50 @@ description: >-
 
 ---
 
-## 5. `codex-bridge` 标准调用与历史追溯规范
+## 5. `codex-bridge` 标准调用、审批与历史追溯规范
 
-> 底层走 Codex 官方 `codex app-server --stdio` JSON-RPC v2 协议（随用随起、用完即关，零常驻进程、不改内部库）：
-> - **沙箱与三层审批漏斗**：
->   1. `work`/`resume` 默认 `workspaceWrite` + `networkAccess: true` + `approvalPolicy: on-request` + `approvalsReviewer: auto_review`（写权限严格锁在工作区内，允许联网装包/查文档/联调，常规越界由 Codex 内置风控子 Agent 自动审理）；`ask` 默认只读可联网，`review` 默认离线只读（如需断网加 `--offline`）。
->   2. **AGY 代理审批协议**：极少数 `auto_review` 也拦截升级的请求，`codex-bridge` 会输出 `=== CODEX_APPROVAL_REQUIRED ===` 并等待 `stdin` 回复（`accept` / `acceptForSession` / `decline`，默认 180 秒超时自动拒绝）。AGY 启动 `codex-bridge work/resume` 时应设置 `NotificationTimeoutSeconds: 45`；收到提醒若见审批块：
->      - 确认安全且符合任务 Spec → AGY 直接 `manage_task(action="send_input", Input="accept\n")` 放行；
->      - 涉及高危红线（删数据、停服、花钱、改密钥/权限、对外发消息、`git push --force`）→ **严禁自批，先停下来问用户拍板**，再按用户决定发送 `accept\n` 或 `decline\n`。
-> - 所有由 AGY 创建的会话自动持久化，并原生调用 `thread/name/set` 统一打上中括号前缀：**`[AGY·查]`（摸底/盲测）**、**`[AGY·写]`（施工）**、**`[AGY·审]`（审查）**，方便用户和 AGY 一眼区分于手动对话，且在 Codex Desktop 侧边栏原生可见（注：受 Codex Desktop 上游缓存机制限制，运行中新产生的外部会话需重开 Codex App 刷新列表）。
-> - **跨 AGY 对话 / 上下文压缩后找回历史**：直接调用 `codex-bridge list --dir <目标目录> --only-agy` 获取历史 `thread_id`，再按需 `codex-bridge show --thread-id <UUID>` 读取完整历史，随后可无缝 `codex-bridge resume --thread-id <UUID>` 续聊。
-> - 长提示词统一先写入临时文件再通过 `--prompt-file` 传入，并务必通过 `--title` 给出简洁中文任务名。
+> **脚本路径解析**：设 `BRIDGE` 为**已加载的本 `SKILL.md` 同级目录下的 `scripts/codex-bridge` 绝对路径**（例如 `~/.gemini/config/skills/neon-gpt-orchestrator/scripts/codex-bridge`），绝不在业务仓库盲猜 `./scripts/codex-bridge`。
+
+- **沙箱与审批策略**：
+  1. **默认模式（推荐）**：`work` / `resume` 默认 `workspaceWrite`（可联网，文件写权限严格锁在工作区内）+ `approvalPolicy: on-request` + `approvalsReviewer: auto_review`（由 Codex 内置 Guardian 自动风控裁决；若 Guardian 拒绝某越界操作，Codex 会在当轮汇报原因，由 Neon 评估后决定自行代执行或请示用户）；`ask` 默认只读可联网，`review` 默认离线只读（需断网可加 `--offline`）。
+  2. **可选 AGY 代理审批模式（`--approvals-reviewer user`）**：仅用于普通客户端审批（企业受管 `prompt-user` 真人检查点仍归交互式真人客户端）。启用后启动后台任务应设 `NotificationTimeoutSeconds: 45`；若日志出现 `=== CODEX_APPROVAL_REQUIRED ===`（含 `request_id`、`command`/`file_changes`、`reason`），**回复必须带 `request_id` 前缀**（不带 ID 的裸回复会被拒绝以防错批）：
+     - 确认安全且符合 Spec → 调用 `manage_task(Action="send_input", TaskId="<task_id>", Input="<request_id> accept\n")`；
+     - 触碰高危红线（删数据、停服、花钱、改密钥/权限、对外发消息、`git push --force`）→ **严禁自批，先问用户拍板**，再回传 `<request_id> accept\n` 或 `<request_id> decline\n`。
+- **命名与跨对话追溯**：
+  - 所有会话自动持久化并原生命名：**`[AGY·查]` / `[AGY·写]` / `[AGY·审]`**，在 Codex Desktop 侧边栏原生可见（注：受 Codex Desktop 上游缓存限制，运行中新产生的外部会话需重开 App 刷新）。
+  - 换新 AGY 对话或压缩上下文后，用 `list --dir <project-dir> --only-agy`（自动翻页并包含关联 worktree 线程）、`show --thread-id <UUID> --full`（摘要视图，含命令输出截断与改动路径）或 `show --thread-id <UUID> --json`（原始完整 JSON）找回历史并 `resume`。
+- **长提示词与输出**：长派活单统一先写入临时文件通过 `--prompt-file` 传入，并务必通过 `--title` 给简洁中文任务名；多路并行时为每个 worker 指定独立的 `--out` 文件路径。
 
 ```bash
 # 1) 只读摸底 / 双路盲测（自动命名 [AGY·查] <标题>）
-./scripts/codex-bridge ask \
-  --worker <active-worker> --effort <active-effort> \
-  --dir <target-dir> --title "核查鉴权模块现状" --prompt-file <prompt.md>
+"$BRIDGE" ask \
+  --worker astra-standard --effort xhigh \
+  --dir /path/to/project --title "核查鉴权模块现状" --prompt-file /tmp/ask.md
 
-# 2) 全栈施工（自动命名 [AGY·写] <标题>；多路并行必加 --worktree；前端可用 --image 附原型图）
-./scripts/codex-bridge work \
-  --worker <active-worker> --effort <active-effort> \
-  --dir <target-dir> --title "实现个人上下文索引" --prompt-file <work-order.md> [--worktree] [--image mockup.png]
+# 2) 全栈施工（自动命名 [AGY·写] <标题>）
+"$BRIDGE" work \
+  --worker astra-standard --effort xhigh \
+  --dir /path/to/project --title "实现个人上下文索引" --prompt-file /tmp/spec.md
 
-# 3) 定向返工续跑（复用上一次或 list 查到的 thread_id）
-./scripts/codex-bridge resume \
-  --worker <active-worker> --effort <active-effort> \
-  --thread-id <UUID> --prompt-file <followup.md>
+# 2b) 多路并行隔离施工 / 前端附原型图示例
+"$BRIDGE" work \
+  --worker astra-standard --effort xhigh \
+  --dir /path/to/project --worktree --image /tmp/mockup.png \
+  --title "实现设置页UI" --prompt-file /tmp/ui-spec.md --out /tmp/ui-result.md
 
-# 4) 独立新鲜会话代码审查（自动命名 [AGY·审] <标题>；跟随全局 Worker 与思考强度）
-./scripts/codex-bridge review \
-  --worker <active-worker> --effort <active-effort> \
-  --dir <target-dir> --title "鉴权改动审查" --uncommitted --prompt-file <review-criteria.md>
+# 3) 定向返工续跑（自动继承原线程 cwd/沙箱/审批设置）
+"$BRIDGE" resume \
+  --worker astra-standard --effort xhigh \
+  --thread-id <UUID> --prompt-file /tmp/followup.md
+
+# 4) 独立新建持久化审查线程（自动命名 [AGY·审] <标题>；原生 diff 审查不传 prompt，带验收准则则传 --prompt-file）
+"$BRIDGE" review \
+  --worker astra-standard --effort xhigh \
+  --dir /path/to/project --title "鉴权改动审查" --uncommitted
 
 # 5) 跨对话/压缩后找回历史对话并查看完整记录
-./scripts/codex-bridge list --dir <target-dir> --only-agy --limit 20
-./scripts/codex-bridge show --thread-id <UUID>
+"$BRIDGE" list --dir /path/to/project --only-agy --limit 20
+"$BRIDGE" show --thread-id <UUID> --full
 ```
 
 ---
