@@ -36,7 +36,7 @@
 
 ## 一键安装
 
-推荐直接装进 Antigravity 全局 Skills 目录（`~/.gemini/config/skills/`），平时**不会**干扰普通聊天，需要时在任意项目输入框敲 **`/`** 手动激活。
+推荐直接装进 Antigravity 全局 Skills 目录（`~/.gemini/config/skills/`）。本 Skill 采用**严格仅手动激活**策略——哪怕你在普通对话里提到了 GPT、Codex 或代码审查，也绝不会自动加载介入；只有当你显式输入 **`/<skill-name>`**（或直接点名启用本 Skill）时才会激活。
 
 ### 方式 1：Clone 后一键软链安装（推荐，后续 `git pull` 即刻更新）
 

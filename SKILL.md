@@ -1,12 +1,11 @@
 ---
 name: neon-gpt-orchestrator
 description: >-
-  On-demand orchestration skill for Gemini 4 Neon acting as Manager/Coordinator
-  with GPT (Codex) as Universal Executor, Fact-Checker, and Reviewer via
-  codex-bridge. Activate ONLY when the user explicitly invokes this skill via
-  slash command or explicitly asks to collaborate/delegate/review with GPT/Codex
-  or switch the active GPT Worker or reasoning effort. Do not auto-activate for
-  unrelated casual chat.
+  STRICTLY MANUAL-ONLY. ONLY activate when the user explicitly invokes this
+  skill via slash command (e.g. /neon-gpt-orchestrator) or directly asks to
+  turn on this skill by name. Outside explicit user invocation, DO NOT load or
+  activate this skill on your own under any circumstance, even if the user
+  mentions GPT, Codex, delegation, or code review.
 ---
 
 # Neon + GPT 元协作框架（管做分离版）

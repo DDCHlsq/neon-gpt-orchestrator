@@ -93,14 +93,14 @@ if [[ "${MODE}" == "symlink" ]]; then
   else
     # If using a custom slash name, copy SKILL.md with updated frontmatter name and symlink scripts/references
     mkdir -p "${DEST}"
-    sed "s/^name: neon-gpt-orchestrator$/name: ${SKILL_NAME}/" "${SCRIPT_DIR}/SKILL.md" > "${DEST}/SKILL.md"
+    sed -e "s/^name: neon-gpt-orchestrator$/name: ${SKILL_NAME}/" -e "s|/neon-gpt-orchestrator|/${SKILL_NAME}|g" "${SCRIPT_DIR}/SKILL.md" > "${DEST}/SKILL.md"
     ln -s "${SCRIPT_DIR}/scripts" "${DEST}/scripts"
     ln -s "${SCRIPT_DIR}/references" "${DEST}/references"
     echo "Installed custom-named skill '/${SKILL_NAME}' -> ${DEST}"
   fi
 else
   mkdir -p "${DEST}"
-  sed "s/^name: neon-gpt-orchestrator$/name: ${SKILL_NAME}/" "${SCRIPT_DIR}/SKILL.md" > "${DEST}/SKILL.md"
+  sed -e "s/^name: neon-gpt-orchestrator$/name: ${SKILL_NAME}/" -e "s|/neon-gpt-orchestrator|/${SKILL_NAME}|g" "${SCRIPT_DIR}/SKILL.md" > "${DEST}/SKILL.md"
   cp -R "${SCRIPT_DIR}/scripts" "${DEST}/scripts"
   cp -R "${SCRIPT_DIR}/references" "${DEST}/references"
   chmod +x "${DEST}/scripts/codex-bridge"
