@@ -141,3 +141,9 @@ neon-gpt-orchestrator/
     ├── templates.md               # 反问 / 派活单 / 双路盲测 / 审查模板
     └── GEMINI.optional.md         # 可选的常驻规则模板（手动 `/` 触发模式无需使用）
 ```
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 DDCHlsq
