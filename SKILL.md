@@ -126,7 +126,7 @@ disable-model-invocation: true
      - 确认安全且符合 Spec → 调用 `manage_task(Action="send_input", TaskId="<task_id>", Input="<request_id> accept\n")`；
      - 触碰高危红线（删数据、停服、花钱、改密钥/权限、对外发消息、`git push --force`）→ **严禁自批，先问用户拍板**，再回传 `<request_id> accept\n` 或 `<request_id> decline\n`。
 - **命名与跨对话追溯**：
-  - 所有会话自动持久化并原生命名：**`[AGY·查]` / `[AGY·写]` / `[AGY·审]`**，在 Codex Desktop 侧边栏原生可见（注：受 Codex Desktop 上游缓存限制，运行中新产生的外部会话需重开 App 刷新）。
+  - 所有会话自动持久化并原生命名：**`[AGY·查]`** / **`[AGY·写]`** / **`[AGY·审]`**，在 Codex Desktop 侧边栏原生可见（注：受 Codex Desktop 上游缓存限制，运行中新产生的外部会话需重开 App 刷新）。
   - 换新 AGY 对话或压缩上下文后，用 `list --dir <project-dir> --only-agy`（自动翻页并包含关联 worktree 线程）、`show --thread-id <UUID> --full`（摘要视图，含命令输出截断与改动路径）或 `show --thread-id <UUID> --json`（原始完整 JSON）找回历史并 `resume`。
 - **长提示词与输出**：长派活单统一先写入临时文件通过 `--prompt-file` 传入，并务必通过 `--title` 给简洁中文任务名；多路并行时为每个 worker 指定独立的 `--out` 文件路径。
 

@@ -2,7 +2,7 @@
 
 [English](./README.md) | **简体中文**
 
-一套面向 **Google Antigravity（Gemini 4 Neon）× OpenAI Codex（GPT-6.2 Astra / Sol）** 的**「管做分离」多模型协同 Skill**。
+一套面向 **Google Antigravity（Gemini 4 Neon）× OpenAI Codex（GPT-6.2 Astra / Sol）** 的 **「管做分离」多模型协同 Skill**。
 
 当手头没有 Claude、只有 Gemini 4 Neon 和 GPT（Codex）时，本 Skill 将 **Gemini 4 Neon** 的管理/产品/审美/沟通优势与 **GPT（Codex）** 的严谨工程执行/事实核查/代码审查优势彻底解耦，通过官方 `codex app-server --stdio` 协议实现零黑魔法、可追溯、可并发、可动态切换模型的协作闭环。
 
@@ -20,7 +20,7 @@
    - 支持开头或中途随时切换：`6.2 Astra Standard` / `6.2 Astra Fast` / `6.2 Sol Standard` / `6.2 Sol Fast` / `6.2 Sol UltraFast`（注：Astra 不支持 `ultrafast`），思考强度支持 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。摸底、施工、续跑、审查（同步覆写 `review_model`）统一跟随当前配置，新对话自动回落默认值防降智。
 4. **纯官方 `codex app-server --stdio` 协议（零黑魔法、零常驻进程）**
    - 短命子进程随用随起、用完即关，天然支持并发（多路并行写代码通过 `--worktree` 隔离在 `~/.cache/agy-worktrees/` 独立目录，不与 `/tmp` 串写）；
-   - 原生写入 `source=vscode` 并调用 `thread/name/set` 自动打上中括号前缀：**`[AGY·查]` / `[AGY·写]` / `[AGY·审]`**，在 Codex Desktop 侧边栏原生可辨识（注：受 Codex Desktop 上游缓存机制限制，运行中新产生的外部会话需重开 App 刷新列表）；
+   - 原生写入 `source=vscode` 并调用 `thread/name/set` 自动打上中括号前缀：**`[AGY·查]`** / **`[AGY·写]`** / **`[AGY·审]`**，在 Codex Desktop 侧边栏原生可辨识（注：受 Codex Desktop 上游缓存机制限制，运行中新产生的外部会话需重开 App 刷新列表）；
    - 通过 `codex-bridge list --only-agy`（支持自动翻页及关联 worktree 匹配）与 `show --full` / `show --json`，即便换新 AGY 对话或压缩上下文也能完整找回历史 `thread_id` 与操作证据并无缝 `resume`。
 5. **沙箱与审批策略**
    - `work`/`resume` 默认 `workspaceWrite` + `networkAccess: true`（写权限严格锁在工作区内，允许联网装包/查文档/联调）+ `approvalPolicy: on-request` + `approvalsReviewer: auto_review`（由 Codex 内置 Guardian 自动风控裁决；被拒后由 Codex 汇报原因，交 Neon 评估或请示人类）；
