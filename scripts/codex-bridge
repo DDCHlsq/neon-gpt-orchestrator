@@ -889,25 +889,26 @@ def resolve_review_scope_for_custom_prompt(
 
 def add_worker_options(
     p: argparse.ArgumentParser,
-    dir_default: str | None = ".",
+    inherit_thread: bool = False,
     allow_output_schema: bool = True,
     allow_net_and_approval: bool = True,
 ) -> None:
+    default_hint = " (default: inherited from the thread)." if inherit_thread else " (default: %(default)s)."
     p.add_argument(
         "--worker",
-        default=os.environ.get("CODEX_BRIDGE_WORKER", "astra-standard"),
-        help="Worker preset (default: astra-standard) or custom 'model:tier'.",
+        default=None if inherit_thread else os.environ.get("CODEX_BRIDGE_WORKER", "astra-standard"),
+        help="Worker preset or custom 'model:tier'" + default_hint,
     )
     p.add_argument(
         "--effort",
-        default=os.environ.get("CODEX_BRIDGE_EFFORT", "xhigh"),
+        default=None if inherit_thread else os.environ.get("CODEX_BRIDGE_EFFORT", "xhigh"),
         choices=EFFORTS,
-        help="Reasoning effort (default: xhigh).",
+        help="Reasoning effort" + default_hint,
     )
     p.add_argument(
         "--dir",
-        default=dir_default,
-        help="Working directory." + (" (default: current directory)" if dir_default else " (omit on resume to keep thread cwd)"),
+        default=None if inherit_thread else ".",
+        help="Working directory" + default_hint,
     )
     p.add_argument("--title", help="Short human-readable task title (auto-prefixed with [AGY·查/写/审]).")
     if allow_net_and_approval:
@@ -1014,7 +1015,7 @@ def main() -> int:
     )
 
     p_resume = sub.add_parser("resume", help="Continue an existing thread by --thread-id (inherits thread policies unless overridden).")
-    add_worker_options(p_resume, dir_default=None)
+    add_worker_options(p_resume, inherit_thread=True)
     p_resume.add_argument("--thread-id", required=True, help="Thread UUID to resume.")
     p_resume.add_argument(
         "--sandbox",
@@ -1144,7 +1145,21 @@ def main() -> int:
             return 0
 
     # Execution commands: ask, work, resume, review
-    worker_label, model, tier = resolve_worker(args.worker)
+    worker_params: dict[str, str] = {}
+    config_overrides: list[str] = []
+    if args.worker is None:
+        worker_label, model, tier = "inherited", None, None
+    else:
+        worker_label, model, tier = resolve_worker(args.worker)
+        worker_params = {"model": model, "serviceTier": tier}
+    # Resume must restore persisted settings before applying any model overrides.
+    if args.command != "resume":
+        config_overrides = [
+            f'model="{model}"',
+            f'service_tier="{tier}"',
+            f'model_reasoning_effort="{args.effort}"',
+        ]
+
     prompt_text, stdin_consumed = read_prompt(args.prompt, args.prompt_file)
     if args.command in ("ask", "work", "resume") and not prompt_text:
         raise SystemExit(f"{args.command} requires --prompt or --prompt-file.")
@@ -1177,12 +1192,6 @@ def main() -> int:
             review_target = {"type": "uncommittedChanges"}
             review_scope_meta = {"mode": "native_uncommittedChanges"}
 
-    config_overrides = [
-        f'model="{model}"',
-        f'service_tier="{tier}"',
-        f'model_reasoning_effort="{args.effort}"',
-    ]
-    if args.command == "review":
         config_overrides.append(f'review_model="{model}"')
 
     worktree_info: dict[str, Any] | None = None
@@ -1207,17 +1216,14 @@ def main() -> int:
                 if args.command == "ask":
                     sandbox_policy: dict[str, Any] = {"type": "readOnly", "networkAccess": network_on}
                 else:
-                    writable_root = worktree_info["worktree_root"] if worktree_info else str(cwd)
-                    sandbox_policy = {
-                        "type": "workspaceWrite",
-                        "networkAccess": network_on,
-                        "writableRoots": [writable_root],
-                    }
+                    sandbox_policy = {"type": "workspaceWrite", "networkAccess": network_on}
+                    if worktree_info and worktree_info["worktree_root"] != str(cwd):
+                        sandbox_policy["writableRoots"] = [worktree_info["worktree_root"]]
 
                 start_params: dict[str, Any] = {
+                    "threadSource": "user",
                     "cwd": str(cwd),
-                    "model": model,
-                    "serviceTier": tier,
+                    **worker_params,
                     "sandbox": sandbox,
                     "approvalPolicy": approval_policy,
                     "ephemeral": False,
@@ -1233,8 +1239,7 @@ def main() -> int:
                 images = getattr(args, "image", []) or []
                 turn_params: dict[str, Any] = {
                     "threadId": tid,
-                    "model": model,
-                    "serviceTier": tier,
+                    **worker_params,
                     "effort": args.effort,
                     "approvalPolicy": approval_policy,
                     "sandboxPolicy": sandbox_policy,
@@ -1277,14 +1282,10 @@ def main() -> int:
 
             if args.command == "resume":
                 assert prompt_text is not None
-                resume_params: dict[str, Any] = {
-                    "threadId": args.thread_id,
-                    "model": model,
-                    "serviceTier": tier,
-                }
+                resume_params: dict[str, Any] = {"threadId": args.thread_id}
                 if args.dir is not None:
                     resume_params["cwd"] = str(cwd)
-                if args.sandbox is not None:
+                if args.sandbox is not None and (args.online or args.offline):
                     resume_params["sandbox"] = args.sandbox
                 if args.approval_policy is not None:
                     resume_params["approvalPolicy"] = args.approval_policy
@@ -1302,11 +1303,14 @@ def main() -> int:
                 images = getattr(args, "image", []) or []
                 turn_params = {
                     "threadId": tid,
-                    "model": model,
-                    "serviceTier": tier,
-                    "effort": args.effort,
+                    **worker_params,
                     "input": build_turn_input(prompt_text, images),
                 }
+                if args.effort is not None:
+                    turn_params["effort"] = args.effort
+                elif worker_params and r_res.get("reasoningEffort"):
+                    # Changing model can reset effort unless the turn carries it forward.
+                    turn_params["effort"] = r_res["reasoningEffort"]
                 if args.dir is not None:
                     turn_params["cwd"] = effective_cwd
                 if args.approval_policy is not None:
@@ -1317,32 +1321,30 @@ def main() -> int:
                 if args.sandbox is not None or args.offline or args.online:
                     cur_sb = r_res.get("sandbox")
                     cur_sb_dict = dict(cur_sb) if isinstance(cur_sb, dict) else {}
+                    sb_type = cur_sb_dict.get("type")
                     if args.sandbox == "read-only":
                         new_sb: dict[str, Any] = {"type": "readOnly"}
-                        if "networkAccess" in cur_sb_dict and isinstance(cur_sb_dict["networkAccess"], bool):
-                            new_sb["networkAccess"] = cur_sb_dict["networkAccess"]
                     elif args.sandbox == "workspace-write":
-                        new_sb = {
-                            "type": "workspaceWrite",
-                            "writableRoots": cur_sb_dict.get("writableRoots") or [effective_cwd],
-                        }
-                        if "networkAccess" in cur_sb_dict and isinstance(cur_sb_dict["networkAccess"], bool):
-                            new_sb["networkAccess"] = cur_sb_dict["networkAccess"]
+                        new_sb = {"type": "workspaceWrite"}
+                        if cur_sb_dict.get("writableRoots"):
+                            new_sb["writableRoots"] = cur_sb_dict["writableRoots"]
                         for k in ("excludeSlashTmp", "excludeTmpdirEnvVar"):
                             if k in cur_sb_dict:
                                 new_sb[k] = cur_sb_dict[k]
                     else:
-                        sb_type = cur_sb_dict.get("type")
-                        if (args.offline or args.online) and sb_type not in ("readOnly", "workspaceWrite"):
+                        if sb_type not in ("readOnly", "workspaceWrite"):
                             raise SystemExit(
                                 f"Cannot toggle --offline/--online on thread with sandbox type '{sb_type}' without passing --sandbox read-only|workspace-write."
                             )
-                        new_sb = cur_sb_dict or {"type": "workspaceWrite", "writableRoots": [effective_cwd]}
+                        new_sb = cur_sb_dict
 
-                    if args.offline and new_sb.get("type") in ("readOnly", "workspaceWrite"):
-                        new_sb["networkAccess"] = False
-                    elif args.online and new_sb.get("type") in ("readOnly", "workspaceWrite"):
-                        new_sb["networkAccess"] = True
+                    network_access = cur_sb_dict.get("networkAccess")
+                    if args.online or args.offline:
+                        new_sb["networkAccess"] = args.online
+                    elif sb_type == "externalSandbox":
+                        new_sb["networkAccess"] = network_access == "enabled"
+                    elif sb_type in ("readOnly", "workspaceWrite") and isinstance(network_access, bool):
+                        new_sb["networkAccess"] = network_access
                     turn_params["sandboxPolicy"] = new_sb
 
                 if output_schema_obj is not None:
@@ -1352,18 +1354,22 @@ def main() -> int:
                 turn_id = turn_res["turn"]["id"]
                 result = client.wait_for_turn_completion(tid, turn_id, is_review=False)
 
+                effective_model = turn_params.get("model", r_res.get("model"))
+                raw_tier = turn_params.get("serviceTier", r_res.get("serviceTier"))
+                effective_tier = "priority" if raw_tier == "fast" else raw_tier
+                effective_effort = turn_params.get("effort", r_res.get("reasoningEffort"))
                 meta = {
                     "command": "resume",
                     "worker": worker_label,
-                    "model": r_res.get("model") or model,
-                    "service_tier": r_res.get("serviceTier") or tier,
-                    "effort": args.effort,
+                    "model": effective_model,
+                    "service_tier": effective_tier,
+                    "effort": effective_effort,
                     "approval_policy": r_res.get("approvalPolicy"),
                     "requested": {"model": model, "service_tier": tier, "effort": args.effort},
                     "effective": {
-                        "model": r_res.get("model"),
-                        "service_tier": r_res.get("serviceTier"),
-                        "reasoning_effort": r_res.get("reasoningEffort"),
+                        "model": effective_model,
+                        "service_tier": effective_tier,
+                        "reasoning_effort": effective_effort,
                         "approval_policy": r_res.get("approvalPolicy"),
                         "approvals_reviewer": r_res.get("approvalsReviewer"),
                     },
@@ -1381,9 +1387,9 @@ def main() -> int:
                 t_res = client.call(
                     "thread/start",
                     {
+                        "threadSource": "user",
                         "cwd": str(cwd),
-                        "model": model,
-                        "serviceTier": tier,
+                        **worker_params,
                         "sandbox": "read-only",
                         "approvalPolicy": "never",
                         "ephemeral": False,

@@ -40,10 +40,12 @@ disable-model-invocation: true
 
 ## 2. 全局 GPT Worker 与思考强度（仅当前对话生效、随时热切换）
 
-当前 AGY 对话内始终维护两个全局状态变量，**新开对话自动回落默认值**（避免上次图快切低配后忘切回导致暗中降智），并**统一作用于 `ask`、`work`、`resume` 和 `review`**（除非用户针对某次任务显式单独指定）：
+当前 AGY 对话内维护两项全局设置，供 `ask`、`work` 和 `review` 新建线程时使用。用户可针对单次任务显式指定，新开 AGY 对话时恢复默认值。
 
 - **默认全局 Worker**：`6.2 Astra Standard`（`--worker astra-standard`）
 - **默认思考强度**：`xhigh`（`--effort xhigh`，无论 Astra 还是 Sol 均默认 `xhigh`）
+
+直接调用脚本新建线程时，可用 `CODEX_BRIDGE_WORKER` 和 `CODEX_BRIDGE_EFFORT` 设置默认值。`resume` 忽略这两个环境变量，默认继承原线程的模型、服务档位、思考强度、工作目录与权限。只有显式传 `--worker` 才切换模型和档位，只有显式传 `--effort` 才切换思考强度。
 
 ### 支持的预设映射（对齐本机 `codex-cli 0.172.0` 模型目录）
 
@@ -94,7 +96,7 @@ disable-model-invocation: true
 2. **产出 Spec / 原型**：
    - 写清目标、精确范围、接口/行为契约、可执行验收标准与禁区；
    - **前端/UI 任务**：Neon 前置消化全部审美决策——给清布局层级、Design Token、完整状态（默认/加载/空态/报错）及**最终定稿文案**，复杂页面附低成本原型图或静态草图（通过 `--image` 传入），让 GPT 严谨还原。
-3. **派活执行**：通过 `codex-bridge work` 派发（默认 `workspaceWrite` 可联网沙箱 + `on-request` + `auto_review`）；需要定向返工时用 `codex-bridge resume --thread-id <UUID>` 复用同一施工上下文（未传参数自动继承原线程目录与权限）。
+3. **派活执行** 用 `codex-bridge work` 派发任务，默认使用可联网的 `workspaceWrite` 沙箱、`on-request` 审批策略和 `auto_review` 审批方。定向返工时用 `codex-bridge resume --thread-id <UUID>`，默认沿用原线程的模型、服务档位、思考强度、目录与权限。需要切换模型和档位时加 `--worker`，需要调整思考强度时加 `--effort`。
 4. **并行写代码隔离铁律**：单路串行默认直接在目标目录施工；**只要同时启动多个写代码 Worker，必须保证互不影响**——Git 仓库强制加 `--worktree`（在 `~/.cache/agy-worktrees/` 下建立独立分支与沙箱根，自动保留子目录路径，验收后合回并清理），非 Git 仓库严格限定无交集子目录。
 
 ### 模式 3：双路盲测并行（高杠杆节点 · 按需触发）
@@ -121,12 +123,13 @@ disable-model-invocation: true
 > **脚本路径解析**：设 `BRIDGE` 为**已加载的本 `SKILL.md` 同级目录下的 `scripts/codex-bridge` 绝对路径**（例如 `~/.gemini/config/skills/neon-gpt-orchestrator/scripts/codex-bridge`），绝不在业务仓库盲猜 `./scripts/codex-bridge`。
 
 - **沙箱与审批策略**：
-  1. **默认模式（推荐）**：`work` / `resume` 默认 `workspaceWrite`（可联网，文件写权限严格锁在工作区内）+ `approvalPolicy: on-request` + `approvalsReviewer: auto_review`（由 Codex 内置 Guardian 自动风控裁决；若 Guardian 拒绝某越界操作，Codex 会在当轮汇报原因，由 Neon 评估后决定自行代执行或请示用户）；`ask` 默认只读可联网，`review` 默认离线只读（需断网可加 `--offline`）。
-  2. **可选 AGY 代理审批模式（`--approvals-reviewer user`）**：仅用于普通客户端审批（企业受管 `prompt-user` 真人检查点仍归交互式真人客户端）。启用后启动后台任务应设 `NotificationTimeoutSeconds: 45`；若日志出现 `=== CODEX_APPROVAL_REQUIRED ===`（含 `request_id`、`command`/`file_changes`、`reason`），**回复必须带 `request_id` 前缀**（不带 ID 的裸回复会被拒绝以防错批）：
+  1. `work` 默认使用 `workspaceWrite`、`networkAccess: true`、`approvalPolicy: on-request` 和 `approvalsReviewer: auto_review`。Codex 内置 Guardian 裁决越界操作，被拒后由 Codex 汇报原因，交 Neon 评估或请示用户。服务端默认允许写入工作目录，仅从仓库子目录运行 `work --worktree` 时额外授权写入整个隔离 worktree。`ask` 默认为只读且可联网，`ask` 和 `work` 可用 `--offline` 断网。`review` 默认为离线只读。
+  2. `resume` 默认继承原线程的模型、服务档位、思考强度、目录与权限（含沙箱、联网和审批设置）。显式传 `--worker` 才切换模型和档位，显式传 `--effort` 才切换思考强度。目录与权限也可通过对应参数单独覆盖。
+  3. **可选 AGY 代理审批模式** 通过 `--approvals-reviewer user` 启用，仅用于普通客户端审批（企业受管 `prompt-user` 真人检查点仍归交互式真人客户端）。启用后启动后台任务应设 `NotificationTimeoutSeconds: 45`。若日志出现 `=== CODEX_APPROVAL_REQUIRED ===`（含 `request_id`、`command`/`file_changes`、`reason`），**回复必须带 `request_id` 前缀** 才会被接受，以防错批。
      - 确认安全且符合 Spec → 调用 `manage_task(Action="send_input", TaskId="<task_id>", Input="<request_id> accept\n")`；
      - 触碰高危红线（删数据、停服、花钱、改密钥/权限、对外发消息、`git push --force`）→ **严禁自批，先问用户拍板**，再回传 `<request_id> accept\n` 或 `<request_id> decline\n`。
 - **命名与跨对话追溯**：
-  - 所有会话自动持久化并原生命名：**`[AGY·查]`** / **`[AGY·写]`** / **`[AGY·审]`**，在 Codex Desktop 侧边栏原生可见（注：受 Codex Desktop 上游缓存限制，运行中新产生的外部会话需重开 App 刷新）。
+  - `ask`、`work` 和 `review` 在 `thread/start` 中发送 `threadSource="user"`，供用量分析归类为 `user`。线程自动持久化，并分别以 `[AGY·查]`、`[AGY·写]`、`[AGY·审]` 命名。外部线程可能延迟出现在侧边栏，刷新列表或重开 Codex App 后可见。
   - 换新 AGY 对话或压缩上下文后，用 `list --dir <project-dir> --only-agy`（自动翻页并包含关联 worktree 线程）、`show --thread-id <UUID> --full`（摘要视图，含命令输出截断与改动路径）或 `show --thread-id <UUID> --json`（原始完整 JSON）找回历史并 `resume`。
 - **长提示词与输出**：长派活单统一先写入临时文件通过 `--prompt-file` 传入，并务必通过 `--title` 给简洁中文任务名；多路并行时为每个 worker 指定独立的 `--out` 文件路径。
 
@@ -147,9 +150,9 @@ disable-model-invocation: true
   --dir /path/to/project --worktree --image /tmp/mockup.png \
   --title "实现设置页UI" --prompt-file /tmp/ui-spec.md --out /tmp/ui-result.md
 
-# 3) 定向返工续跑（自动继承原线程 cwd/沙箱/审批设置）
+# 3) 定向返工续跑（继承原线程的模型、档位、思考强度、目录与权限）
+# 需要切换模型和档位时加 --worker sol-fast，调整思考强度时加 --effort high。
 "$BRIDGE" resume \
-  --worker astra-standard --effort xhigh \
   --thread-id <UUID> --prompt-file /tmp/followup.md
 
 # 4) 独立新建持久化审查线程（自动命名 [AGY·审] <标题>；原生 diff 审查不传 prompt，带验收准则则传 --prompt-file）

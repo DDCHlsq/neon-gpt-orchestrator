@@ -17,13 +17,14 @@ Designed for workflows where you don't have Claude and work with **Gemini 4 Neon
    - Actively resists blind agreement: when facing high-consequence ambiguity, typos/misconceptions, breaking changes, technical dead ends, or clearly outdated practices, Neon verifies the facts first and pushes back with a concise 4-part prompt (issue → consequence → better path → your call).
 3. **Session-Scoped Hot Switching for Global GPT Worker & Reasoning Effort**
    - Defaults: **Worker = `6.2 Astra Standard`**, **Reasoning Effort = `xhigh`** (default `xhigh` for both Astra and Sol).
-   - Switch anytime at the start or mid-conversation: `6.2 Astra Standard`, `6.2 Astra Fast`, `6.2 Sol Standard`, `6.2 Sol Fast`, `6.2 Sol UltraFast` (note: Astra does not support `ultrafast`), with effort levels `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. Applies uniformly to `ask`, `work`, `resume`, and `review` (explicitly overriding `review_model`), and resets cleanly on new conversations.
+   - Switch anytime at the start or mid-conversation: `6.2 Astra Standard`, `6.2 Astra Fast`, `6.2 Sol Standard`, `6.2 Sol Fast`, `6.2 Sol UltraFast` (note: Astra does not support `ultrafast`), with effort levels `low` / `medium` / `high` / `xhigh` / `max` / `ultra`. The settings apply to new `ask`, `work`, and `review` threads and reset for each new AGY conversation. Reviews also set `review_model` to the selected model. For direct CLI calls, `CODEX_BRIDGE_WORKER` and `CODEX_BRIDGE_EFFORT` set new-thread defaults.
 4. **Official `codex app-server --stdio` Protocol (No Hacks, No Daemon)**
    - Spawns short-lived stdio subprocesses per call and exits cleanly when done, supporting safe parallel runs (parallel write workers isolate cleanly in `~/.cache/agy-worktrees/`, outside `/tmp`).
-   - Persists natively as `source=vscode` and names threads via official `thread/name/set` with clear bracketed prefixes — **`[AGY·查]` (ask)**, **`[AGY·写]` (work)**, **`[AGY·审]` (review)** — making AGY-triggered threads easy to distinguish in Codex Desktop (note: due to an upstream Codex Desktop caching limitation, external threads created while the app is open appear after reopening Codex Desktop).
+   - Threads persist with `source=vscode`. On `thread/start`, the bridge sends `threadSource="user"` for usage reporting. It then calls `thread/name/set` to add the prefix `[AGY·查]` (ask), `[AGY·写]` (work), or `[AGY·审]` (review). External threads can take time to appear in the sidebar. Refresh the list or reopen the Codex App to see them.
    - Survives new AGY conversations and context compaction: recover any past thread with `codex-bridge list --only-agy` (paginated, includes linked worktrees) and `show --full` / `show --json`, then `resume` seamlessly.
 5. **Sandboxed Execution & Approval Controls**
-   - `work` / `resume` default to `workspaceWrite` + `networkAccess: true` (filesystem writes stay strictly inside the workspace while package installs, doc lookups, and API tests work) + `approvalPolicy: on-request` + `approvalsReviewer: auto_review` (Codex's built-in Guardian handles routine boundary decisions; denied actions are reported back for Neon or you to decide).
+   - `work` defaults to `workspaceWrite` with `networkAccess: true`, `approvalPolicy: on-request`, and `approvalsReviewer: auto_review`. Codex's Guardian reviews approval requests and reports denials for Neon or you to decide. The server grants write access to the working directory by default. Only `work --worktree` from a repository subdirectory adds the isolated worktree root to `writableRoots`. Use `--offline` to disable network access.
+   - `resume` inherits the thread's model, service tier, reasoning effort, working directory, and permissions (including sandbox, network, and approval settings). It ignores both new-thread environment defaults. Pass `--worker` to change the model and tier, or `--effort` to change reasoning effort. Changing `--sandbox` preserves the thread's network setting by default. When switching sandboxes, we recommend passing `--online` or `--offline` to make the intended network access explicit.
    - Need AGY to review standard approval prompts live? Pass `--approvals-reviewer user` (enforces monotonic deadlines and strict `<request_id>` matching so late replies can never approve a later request).
 
 ---
@@ -114,7 +115,7 @@ Here `BRIDGE` points to `scripts/codex-bridge` inside your installed skill direc
 # Parallel isolated worktree + UI mockup image attachment (use a distinct --out per worker)
 "$BRIDGE" work --worker astra-standard --effort xhigh --dir /path/to/project --worktree --image /tmp/mockup.png --title "Build settings UI" --prompt-file /tmp/ui-spec.md --out /tmp/ui.md
 
-# Resume an existing thread (inherits original cwd, sandbox, and approval policies unless overridden)
+# Resume with the original model, service tier, reasoning effort, cwd, sandbox, network, and approvals
 "$BRIDGE" resume --thread-id <UUID> --prompt-file /tmp/followup.md
 
 # Native independent code review ([AGY·审]; add --fail-on-block to exit 2 on BLOCK)

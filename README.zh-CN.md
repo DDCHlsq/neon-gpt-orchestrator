@@ -16,14 +16,15 @@
 2. **Stage 0 建设性反问门控（反谄媚 + 追求卓越）**
    - 遇到高后效歧义、笔误/事实误解、Breaking Change、技术硬伤或存在明显更优最佳实践时，**先查实事实**，再以 4 段式结构追问/反问（指出点 → 讲清后果 → 给更优解 → 交还拍板权）。
 3. **全局 GPT Worker 与思考强度热切换（仅当前对话生效）**
-   - 默认：**Worker = `6.2 Astra Standard`**、**思考强度 = `xhigh`**（无论 Astra 还是 Sol 均默认 `xhigh`）；
-   - 支持开头或中途随时切换：`6.2 Astra Standard` / `6.2 Astra Fast` / `6.2 Sol Standard` / `6.2 Sol Fast` / `6.2 Sol UltraFast`（注：Astra 不支持 `ultrafast`），思考强度支持 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。摸底、施工、续跑、审查（同步覆写 `review_model`）统一跟随当前配置，新对话自动回落默认值防降智。
+   - 默认 Worker 为 `6.2 Astra Standard`，Astra 和 Sol 的默认思考强度均为 `xhigh`。
+   - 可随时切换 `6.2 Astra Standard`、`6.2 Astra Fast`、`6.2 Sol Standard`、`6.2 Sol Fast` 或 `6.2 Sol UltraFast`（仅 Sol 支持 `ultrafast`），思考强度支持 `low` / `medium` / `high` / `xhigh` / `max` / `ultra`。配置适用于 `ask`、`work` 和 `review` 新建的线程，审查时同步设置 `review_model`。新开 AGY 对话时恢复默认值。直接调用脚本时，可用 `CODEX_BRIDGE_WORKER` 和 `CODEX_BRIDGE_EFFORT` 设置新线程的默认值。
 4. **纯官方 `codex app-server --stdio` 协议（零黑魔法、零常驻进程）**
    - 短命子进程随用随起、用完即关，天然支持并发（多路并行写代码通过 `--worktree` 隔离在 `~/.cache/agy-worktrees/` 独立目录，不与 `/tmp` 串写）；
-   - 原生写入 `source=vscode` 并调用 `thread/name/set` 自动打上中括号前缀：**`[AGY·查]`** / **`[AGY·写]`** / **`[AGY·审]`**，在 Codex Desktop 侧边栏原生可辨识（注：受 Codex Desktop 上游缓存机制限制，运行中新产生的外部会话需重开 App 刷新列表）；
+   - 线程持久化时记录 `source=vscode`。脚本在 `thread/start` 中发送 `threadSource="user"`，供用量分析归类为 `user`，再调用 `thread/name/set` 为摸底、施工、审查线程分别添加 `[AGY·查]`、`[AGY·写]`、`[AGY·审]` 前缀。外部线程可能延迟出现在侧边栏，刷新列表或重开 Codex App 后可见。
    - 通过 `codex-bridge list --only-agy`（支持自动翻页及关联 worktree 匹配）与 `show --full` / `show --json`，即便换新 AGY 对话或压缩上下文也能完整找回历史 `thread_id` 与操作证据并无缝 `resume`。
 5. **沙箱与审批策略**
-   - `work`/`resume` 默认 `workspaceWrite` + `networkAccess: true`（写权限严格锁在工作区内，允许联网装包/查文档/联调）+ `approvalPolicy: on-request` + `approvalsReviewer: auto_review`（由 Codex 内置 Guardian 自动风控裁决；被拒后由 Codex 汇报原因，交 Neon 评估或请示人类）；
+   - `work` 默认使用 `workspaceWrite`、`networkAccess: true`、`approvalPolicy: on-request` 和 `approvalsReviewer: auto_review`。Codex 内置 Guardian 裁决审批请求，被拒后由 Codex 汇报原因，交 Neon 评估或请示用户。服务端默认允许写入工作目录，仅从仓库子目录运行 `work --worktree` 时才将隔离 worktree 的根目录加入 `writableRoots`。需要断网时加 `--offline`。
+   - `resume` 默认继承原线程的模型、服务档位、思考强度、工作目录与权限（含沙箱、联网和审批设置），忽略上述两个环境变量。显式传 `--worker` 才切换模型和档位，显式传 `--effort` 才切换思考强度。用 `--sandbox` 切换沙箱时，默认沿用原线程的联网设置，建议显式传 `--online` 或 `--offline` 表明本轮是否需要联网。
    - 如需将普通越界审批直接交给 AGY 实时代理审理，可显式传入 `--approvals-reviewer user`（带单调时钟超时与严格 `<request_id>` 校验，防止管道粘包或错批）。
 
 ---
@@ -113,7 +114,7 @@ git clone https://github.com/DDCHlsq/neon-gpt-orchestrator.git ~/.gemini/config/
 # 多路并行隔离施工 + 前端附原型图（每个并行 worker 使用独立 --out）
 "$BRIDGE" work --worker astra-standard --effort xhigh --dir /path/to/project --worktree --image /tmp/mockup.png --title "实现设置页UI" --prompt-file /tmp/ui-spec.md --out /tmp/ui.md
 
-# 续跑已有线程（自动继承原线程目录与权限设置）
+# 续跑已有线程（默认继承原线程的模型、服务档位、思考强度、目录、沙箱、联网与审批设置）
 "$BRIDGE" resume --thread-id <UUID> --prompt-file /tmp/followup.md
 
 # 原生独立审查（自动命名 [AGY·审] ...；需门禁退出码可加 --fail-on-block）

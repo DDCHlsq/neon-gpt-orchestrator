@@ -14,7 +14,7 @@
 3. **全局 GPT Worker + 思考强度（仅当前对话生效、随时热切换）**：
    - 未指定时，默认全局配置为：**Worker = `6.2 Astra Standard`**，**思考强度 = `xhigh`**（无论 Astra 还是 Sol 均默认 `xhigh`）。
    - 用户可在对话开头或中途任意时刻单独或同时切换 Worker（如 `6.2 Astra Fast`、`6.2 Sol Fast`、`6.2 Sol UltraFast`）与思考强度（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`）。
-   - **摸底（`ask`）、施工（`work`/`resume`）与独立审查（`review`）统一跟随当前全局配置**，新开对话自动回落默认值。
+   - `ask`、`work` 和 `review` 新建线程时使用当前全局配置，新开 AGY 对话时恢复默认值。`resume` 默认沿用原线程设置。只有用户显式要求切换时才传对应参数，`--worker` 切换模型与服务档位，`--effort` 切换思考强度。
 4. **并行隔离、历史可追溯与客观验证**：
    - 多个写代码 Worker 并行时，**必须隔离互不影响**（Git 仓库启用 `--worktree`，非 Git 仓库严格拆分为无交集目录）。
    - 所有 AGY 触发的 Codex 会话均通过官方 `app-server` 协议持久化并自动带 `[AGY·查/写/审]` 前缀；换新对话或压缩上下文后，用 `codex-bridge list --only-agy` / `show --full` 即可找回历史 `thread_id` 并 `resume`。
